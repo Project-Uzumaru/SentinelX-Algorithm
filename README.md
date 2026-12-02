@@ -29,7 +29,7 @@ keep independent version histories, both restarting from `v1.0.0`.** The two ver
 unrelated and are **not** expected to stay in sync — each repository follows its own development and
 release cycle.
 
-**Current version of this repository: Kuroko v1.2.0** (see §12 for the changelog).
+**Current version of this repository: Kuroko v1.3.0** (see §12 for the changelog).
 
 ## 1. What problem it solves
 
@@ -202,7 +202,7 @@ CLEAN  <  INFO  <  WATCH  <  SUSPICIOUS  <  MALICIOUS
    > (21/3, 28/4, 35/5, 399/57…), which is precisely the browser's 6+1 per-host connection pool — a
    > property of the network stack, not of behaviour. It is completely insensitive to time span:
    > `browser.events.data.microsoft.com` with 316 hits spread over **22 hours** (4.3 min mean
-   > interval, one connection each for IPv4/IPv6 → ratio 2.14) and `app.wilsonmk.xyz` with 399 hits
+   > interval, one connection each for IPv4/IPv6 → ratio 2.14) and a subdomain of a personal site with 399 hits
    > crammed into **61 seconds** (one every 0.15s) were treated identically. Switching to rate
    > separates them by three orders of magnitude (0.004 vs 6.5 hits/sec).
 
@@ -279,6 +279,82 @@ CLEAN  <  INFO  <  WATCH  <  SUSPICIOUS  <  MALICIOUS
    > www.f2pool.com / static.f2pool.com and similar **marketing sites** (one origin checked it almost
    > daily, like someone watching their own pool dashboard). Actual mining is a persistent connection
    > on a stratum port with hit counts in the thousands.
+
+10. **Four scan axes added in v1.3.0** (`analyze_scan_shapes()`, shared verbatim by both engines; public
+    IPv4 only). Previously the horizontal axis only looked at high-risk ports, the vertical axis only at
+    ports ≤1024, and the multi-port axis excluded common service ports — so **scans on common ports
+    (80/443/993…) and sequential scans of high ports were invisible**. All four axes key on structure
+    (/16, /24, consecutive runs) rather than "many IPs": in this fleet the info-side daily fan-out on
+    port 443 has p90=149 and p99=946, so raw IP counts would misfire constantly.
+
+    | Axis | Criterion | Severity | Hits in 31 days |
+    |---|---|---|---|
+    | `mail_spray` | targets on 25/110/143/465/587/993/995 counted **by distinct /16**: ≥`MAIL_SPRAY_SUSPICIOUS`(40) / ≥`MAIL_SPRAY_MALICIOUS`(150) | SUSPICIOUS / MALICIOUS | 22 origin-days on info (6 origins) |
+    | `cdn_probe` / `netsample` | one port, ≥`NETSAMPLE_MIN_IPS`(150) IPs, /24s÷IPs ≥0.9 (about one IP per /24), IPs÷/16s ≥8, ≥90% hit only 1-3 times | ≥80% inside Cloudflare ranges → `cdn_probe` **INFO**; otherwise `netsample` SUSPICIOUS | 10, all `cdn_probe` |
+    | `subnet_sweep` | ≥`SWEEP_MIN_HOSTS`(150) hosts of one /24 on one port, ≥90% low-hit; non-public ranges and LAN-discovery ports excluded | SUSPICIOUS | 1 |
+    | `portseq` | longest run of **consecutive** ports on one IP ≥`PORTSEQ_MIN_RUN`(200) / ≥`PORTSEQ_MALICIOUS_RUN`(1000), ≥80% hit only 1-2 times; not limited to ≤1024 | SUSPICIOUS / MALICIOUS | 4 on warning, 3 on info |
+
+    Calibration pitfalls (all observed in real data):
+    - **The mail axis counts /16s, not IPs**: a multi-account mail client reaches 80+ IPs of the
+      Gmail/Outlook pools but never more than 16 /16s; a credential-stuffing tool reaches thousands.
+      20-39 is a grey zone and is not reported.
+    - **The /24 sweep threshold must stay above ~120**: one Apple 17.248.x /24 legitimately shows 117
+      hosts, one Akamai /24 shows 110.
+    - **`portseq` uses consecutive runs, not port totals**: thousands of high ports on one IP are mostly
+      benign here — rotating proxy gateways (2356 ports, 5 days running), port hopping/P2P (10 fixed
+      peers × 4000 ports, 3 days, longest run 1).
+    - **Non-public ranges must be excluded**: NetBIOS (137) and LocalSend (53317) discovery leaking into
+      the proxy sweeps all 254 hosts of 198.18.0.0/24 or 26.x — the exact shape of a subnet sweep.
+    - **Timing only enriches the reason text; it is not a gate**: range-sampling scans put 90% of their
+      targets inside a dozen seconds, which is strong corroboration, but upstream only timestamps
+      destinations hit ≥2 times and scans are mostly single-hit (one case: 1611 of 1622 targets had no
+      timestamp). App start-up and proxy-node latency tests also produce second-level bursts.
+    - **`cdn_probe` only establishes "one-per-/24 batch probing of Cloudflare ranges"**; "picking a fast
+      edge IP" is an inference (only 1 of 10 cases also showed the speed-test tool domain
+      `cf.xiu2.xyz`). Ownership of 104.28-104.31 in the built-in Cloudflare table is unverified.
+
+    **The same function also carries two non-scan axes, plus one cross-node linking step:**
+
+    - **`proxyware` — bandwidth-resale / proxy-exit software**. Forbidden by the terms of service, so a
+      **running client is MALICIOUS outright**. The criterion is the **client endpoint**, not the brand
+      name: a brand's home page and the hosts only its client program contacts are different hostnames
+      (e.g. `c1.traffmonetizer.to`, `api.packetstream.io`, `socket-prod.earn.fm:8443`,
+      `quality.mysterium.network`; full list in `PROXYWARE_CLIENT_ENDPOINTS`).
+      **Any hit on a client endpoint is MALICIOUS** — no count threshold, no manual review (operator's rule); brand site only, no client endpoint → `proxyware_site` INFO. No threshold, because
+      traffmonetizer heartbeats are sparse (one origin ran 11 days at no more than 6 hits a day).
+      **This is the most important finding of this release**: the credential stuffing caught by
+      `mail_spray` lines up day by day with bandwidth-resale software — one origin was entirely normal
+      for 14 days, reached 1100 mail /16s on the **same day** it first contacted traffmonetizer, and both
+      vanished together 9 days later; a second origin under a different account started on the same day.
+      The stuffing traffic is therefore most likely the software's **buyers** using the exit. Scan
+      findings on the same day are annotated by `annotate_proxyware()` ("possibly relayed traffic").
+      The list only holds **seller-side** clients: iproyal / webshare and the website and dashboard of
+      dataimpulse are proxy *buyer* services and are excluded (for dataimpulse only its seller client endpoint
+      `c1.dataimpulse.net` is listed); `l-cdn`, `theta`, `streamr`, `salad`, `meson` were tried and collide with
+      many unrelated domains. **Grass and Gradient were removed from the list** (operator's call: too many false kills — they are
+      browser extensions and show up sporadically on multi-user proxies and shared gateways). Unverified: the honeygain / pawns / repocket endpoints
+      never appeared in the data and are written from public documentation.
+    - **`p2p_shape` — shape-based P2P** (`kind=torrent`, a ToS marker, not a threat). The original P2P
+      axis only knows fixed ports such as 6881-6889; of 162 origin-days with ≥300 high-port targets hit
+      1-2 times, it marked only 49%. Criterion: ≥`P2P_SHAPE_MIN_PEERS`(300) targets on ports
+      ≥`P2P_SHAPE_MIN_PORT`(10000) hit 1-2 times, **and** ≥`P2P_SHAPE_MIN_PORTS`(100) distinct ports.
+      The port-diversity condition excludes app traffic where one service port reaches many IPs (one
+      observed case: 600+ IPs but only 6 distinct ports).
+    - **`apply_cross_node()` — same target from several nodes** (runs after `apply_cross_day`). When one
+      public IP is port-scanned (`vert` / `portseq`) by origins on ≥2 different nodes, the findings are
+      annotated and any still at SUSPICIOUS are raised to MALICIOUS. All three observed instances turned
+      out to be a single account coordinating several machines. Linking is done within one log type
+      (warning or info), not across the two.
+
+    **Traffic confirmed as "not a problem" during calibration (do not add rules for it)**: 5222 is
+    Telegram + WhatsApp on bare IPs, 5223 Apple push + KakaoTalk, 5228 Google push, 3478 STUN, 9339 a
+    mobile game, 7680 Windows update P2P, 22067 Syncthing, 7844 cloudflared — each shows up on a dozen
+    or more nodes at once. "Probing 80 and 443 on the same IP" exists on only 6 origins fleet-wide, all
+    one account's ticketing tool testing CDN edges. Domains that keep failing for days are almost all
+    broken monitoring agents retrying (komari / status / pulse panels) at under 1/s; no C2-beacon shape
+    was found. In 31 days there was no traffic to private ranges and no single-IP flood at ≥2/s.
+
+    None of the four axes takes part in cross-day novelty/streak.
 
 ## 6. Cross-day correlation (the core, `apply_cross_day`)
 
@@ -382,6 +458,15 @@ verdict produced by single-day counts.
 | `MULTIPORT_MAX_HITS` / `_MAX_RUN` / `_MIN_HIGHRISK` | The multi-port axis's three noise filters: sustained-relationship ceiling / contiguous-port-block ceiling / minimum high-risk ports for the semantic anchor |
 | `MINING_DOMAIN_HINTS` | Mining pool domain signature substrings |
 | `MINING_STRATUM_PORTS` / `MINING_SESSION_MIN_HITS` | Stratum port set / sustained-session hit threshold used to separate "actually mining" from "just browsed a pool's website" |
+| `MAIL_PORTS` / `MAIL_SPRAY_SUSPICIOUS` / `_MALICIOUS` | Mail-port spraying: port set / suspicious and malicious /16 thresholds (40 / 150) |
+| `NETSAMPLE_*` / `SWEEP_MIN_HOSTS` / `LAN_DISCOVERY_PORTS` / `SCAN_LOWHIT_*` | Range sampling, /24 sweeps and their shared low-hit test |
+| `PORTSEQ_MIN_RUN` / `_MALICIOUS_RUN` / `_LOWHIT_SHARE` | Sequential single-target scans: consecutive-port thresholds (200 / 1000) and low-hit share |
+| `PROXYWARE_CLIENT_ENDPOINTS` / `PROXYWARE_BRAND_HINTS` | Bandwidth-resale client endpoints (MALICIOUS on hit) / brand sites (INFO) |
+| `SENTINEL_RPC_DOMAINS` / `SENTINEL_RPC_IP_ENDPOINTS` / `SENTINEL_RELATED_SUFFIXES` | Sentinel dVPN node RPCs and related domains |
+| `P2P_SHAPE_MIN_PORT` / `_MIN_PEERS` / `_MIN_PORTS` | Shape-based P2P |
+| `FLOOD_*` / `ATTACK_METER_MIN_HITS` | CC-flood escalation / traffic-counter sites |
+| `HORIZ_HEAVY_TARGET_PORTS` | Horizontal axis drops targets hit on very many ports that day |
+| `OPENAI_CROSSDAY_WINDOW_DAYS` / `OPENAI_SENTINEL_DOMAINS` | Window for the cross-day usage check / anti-bot endpoint counted on the login side |
 
 ## 10. Running it
 
@@ -426,6 +511,93 @@ was) — the reasoning is always reconstructable from the output alone.
   and `torrent` entries.
 
 ## 12. Changelog
+
+### v1.3.0
+
+Based on a manual read of 31 days of archives, 2026-11-01 to 12-01 (21,236 warning / 37,427 info
+origin-days), cross-checked against on-disk forensics of some machines. Criteria and calibration for each
+axis are in §5.10; this section lists only what changed.
+
+**New detection**
+
+- `mail_spray` (mail-port spraying): mailbox credential stuffing was invisible before (one case reached
+  4577 hosts on port 993 across 2778 /16s in a day, nine days running; the old engine gave only a
+  "domain scatter" INFO).
+- `netsample` / `cdn_probe` (range sampling, one IP per /24); sampling of Cloudflare ranges is INFO.
+- `subnet_sweep` (whole-/24 sweeps on common ports).
+- `portseq` (sequential single-target port scans, not limited to ports ≤1024; high-port sequential scans
+  were previously all judged clean).
+- `proxyware` (bandwidth-resale / proxy-exit software): judged by **client endpoint**, not brand name, and
+  MALICIOUS on any hit (operator's rule). The list covers traffmonetizer, packetstream, earn.fm, Mysterium,
+  EarnApp (including its installer CDN), the Bright Data SDK, the DataImpulse seller client, Wipter, 9Hits,
+  and **Sentinel dVPN nodes** (the RPC endpoints from the node config, plus related domains). Scan findings
+  on the same day are annotated as possibly relayed traffic.
+- `p2p_shape` (shape-based P2P: many one-off peers on random high ports), catching roughly the half that
+  the fixed-port method missed.
+- `attack_meter` (dstat-style traffic counters), plus CC-flood escalation for `domain_storm` (several bare
+  IPs on web ports hammered inside the storm window, info engine only; or a counter site visited that day).
+- `apply_cross_node()`: when one public IP is port-scanned by origins on ≥2 nodes, findings are annotated
+  and SUSPICIOUS is raised to MALICIOUS.
+
+**Fixes**
+
+- `domain_storm` recalibrated (rate 2.0 → 0.9, hits 150 → 1000): upstream drops repeat hits from one origin
+  to one destination within one second, so counts are capped near 1/s and the old threshold had switched the
+  axis off. **Concurrency is therefore invisible in the logs**; any reasoning based on it is void.
+- Two target filters on the horizontal high-risk axis: big-provider **service** ranges are dropped (no
+  cloud-hosting ranges), and targets hit on ≥100 ports that day are dropped. Fixes 445 "to" Google/Cloudflare,
+  git over SSH counted as an "SSH fan-out", and port-hopping peers landing on 37215 by chance.
+- Port 22 may be downgraded from MALICIOUS to WATCH by cross-day stability (info engine only). This is the
+  only exception to §6's "cross-day never changes a single-day MALICIOUS": a fixed SSH inventory that grows
+  slowly crosses the malicious line although its targets are almost all old ones.
+- `openai_auth`: the cross-day real-usage check now looks only at ±`OPENAI_CROSSDAY_WINDOW_DAYS`(3) days
+  instead of any day in the archive (usage early in the month used to downgrade many later days of pure
+  registration-bot traffic); OpenAI's anti-bot endpoint `sentinel.openai.com` counts on the login side
+  (heavy normal users barely touch it).
+- The `proxyware` reason no longer asserts "installed on this machine": for a machine that itself serves as
+  someone's proxy (an airport backend, an open SOCKS/HTTP proxy — including weak-password ones found by
+  scanners), a downstream user running a client looks identical. Either way the exit is the fleet's IP and
+  the handling is the same, so the engine marks it MALICIOUS.
+- Added and then removed because they killed too many innocents: Grass / Gradient (browser extensions) and
+  the Keplr wallet's Sentinel endpoints (polled automatically once the wallet is installed). Comments in the
+  code say not to add them back.
+
+**Reports**
+
+- The cross-day overview `FLEET_SUMMARY_*.txt` now opens with a per-machine merge: one line per machine
+  (severity, number of days, first and last date, triggers); the per-day lists remain below. A machine hit
+  every day of the month no longer buries the other alerts.
+
+**Effect** (same 31 days, old → new): warning MALICIOUS 10→79, SUSPICIOUS 2→3, WATCH 2→2, INFO 53→57, P2P 83→98;
+info MALICIOUS 17→462, SUSPICIOUS 25→30, WATCH 62→61, INFO 370→337, P2P 383→513 (units are machine-days).
+Merged per machine, info-side MALICIOUS is 47 machines. Nearly all of the growth comes from `proxyware`: a
+group of Sentinel dVPN nodes and EarnApp exits hit almost every day of the month, and a shared gateway hit
+all month via the Bright Data SDK; the rest is mainly `mail_spray` and the new scan axes. Existing verdicts
+were lowered only by the horizontal-axis target filters and the port-22 cross-day downgrade; windowing
+`openai_auth` moved a 4-day stretch of registration-bot traffic from WATCH back to SUSPICIOUS.
+
+**Known limitations**
+
+- **Collection blind spot**: connection logs cover only nodes whose egress goes through mihomo and is reported
+  by the incus agent. PVE and KVM nodes, and incus nodes whose egress unit is not named `mihomo-*`, have no
+  logs; the longest-running bandwidth-resale machines found were all in the blind spot. "Not in the logs" does
+  not mean "no activity". Node names come from the host's service name and can differ from the instance table.
+- **Fields dropped upstream**: report lines carry no protocol (TCP and UDP are mixed, so SIP scanning and
+  reflection cannot be judged), single hits have no timestamp, and there are no byte counts or durations
+  (long-lived mining, implants calling home and slow brute force are invisible). The data exists upstream.
+- **Attribution**: logs only carry node + internal IP, and internal IPs are reassigned after an instance is
+  deleted; when mapping to accounts with the current instance table, always check the creation date.
+- **Seen but not turned into rules**: sprays on 8080 and similar ports validating public proxy lists (too
+  ambiguous); steady reconnects to one target (indistinguishable from latency monitoring); the "proxy exit"
+  shape (switching on and off, thousands of rare destinations a day; hard to tell from multi-user proxy pools,
+  too few positives).
+- **Rules with few samples**: `attack_meter`, CC-flood escalation and `apply_cross_node()` each rest on 1-3
+  observed cases; their thresholds cannot be calibrated further.
+
+**New tunables**: `MAIL_PORTS`, `MAIL_SPRAY_*`, `NETSAMPLE_*`, `SCAN_LOWHIT_*`, `SWEEP_MIN_HOSTS`,
+`LAN_DISCOVERY_PORTS`, `PORTSEQ_*`, `PROXYWARE_CLIENT_ENDPOINTS`, `PROXYWARE_BRAND_HINTS`, `SENTINEL_RPC_*`,
+`SENTINEL_RELATED_SUFFIXES`, `SENTINEL_NODE_MIN_HITS`, `P2P_SHAPE_*`, `FLOOD_*`, `ATTACK_METER_MIN_HITS`,
+`HORIZ_HEAVY_TARGET_PORTS`, `OPENAI_CROSSDAY_WINDOW_DAYS`, `OPENAI_SENTINEL_DOMAINS`.
 
 ### v1.2.0
 

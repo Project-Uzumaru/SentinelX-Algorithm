@@ -10,6 +10,7 @@
 历史注意：早期版本按「一个月跨度」的合并数据校准，reason 文案里出现
 「一个月的网络波动」——现已改为按当日 24h 语境措辞。
 """
+import datetime as _dt
 import re
 import statistics
 from pathlib import Path
@@ -74,7 +75,7 @@ HIGH_RISK_PORTS = {
     7001,         # WebLogic
     9200,         # Elasticsearch
     # 【不要加回 27017（MongoDB）】它同时落在 Steam/起源引擎的游戏服务器端口段
-    # 27015-27030 里。实测 SGSH2 10.10.17.30（info 08-18/08-19）因此被判 MALICIOUS
+    # 27015-27030 里。实测有 origin 因此被判 MALICIOUS
     # （"27017 成功连接 53 个互不相关公网 IP"），但该 origin 打的是**整个 27015-27098 段**
     # （27015,27016,27018,27019,…,27098），目标全在 Valve 网段（155.133.x / 162.254.x /
     # 146.66.x）——是玩 Steam 游戏，不是扫 MongoDB。在这种满是消费级/游戏流量的数据集里，
@@ -97,7 +98,7 @@ PORT_THRESHOLDS = {
     6697: (8, 25),
     5432: (8, 25),
     # 7001 在本机队有很大的**正当共用**人群：实测 20 条告警横跨 20 个互不相关客户，目标全是
-    # 同一批华为云 IP（60.204/1.92/124.70/124.71/139.9/139.159），彼此还大量重叠——是某个
+    # 同一批云主机 IP，彼此还大量重叠——是某个
     # 应用/代理后端，不是扫描。精确率 0/20。加入机队共享抑制后降到 6 条，但残余的仍是同一
     # 现象（只是端点没跨过 5 节点门槛）。观察到的良性规模上限是 15 台，故按端口 22 的同一
     # 思路把阈值抬到良性天花板之上，保留它对真正大规模 WebLogic 扫描的检测力。
@@ -110,7 +111,7 @@ PORT_THRESHOLDS = {
 # 却**同时存在多客户共用同一台服务器的正当用途**（应用面板、托管数据库、IRC 服务器、
 # 代理后端），一刀切豁免会造成误杀。
 # 实测：端口 7001 在 info 侧产生了 20 条告警、横跨 20 个互不相关的客户，目标全是同一批
-# 华为云 IP；其中 120.46.93.223:7001 出现在 6 个不同节点上（已超过 FLEET_SHARED_MIN_SERVERS），
+# 云主机 IP；其中一个目的地出现在 6 个不同节点上（已超过 FLEET_SHARED_MIN_SERVERS），
 # 说明是共享服务而非各自扫描。故这些端口改为**参与**机队共享抑制：只有当目的地不是
 # 机队共用基础设施时才计入横向扫描。
 SHAREABLE_HIGH_RISK_PORTS = {7001, 5432, 6667, 6697, 5601, 9200, 2181, 5984}
@@ -133,8 +134,7 @@ TORRENT_MIN_DISTINCT = 3
 # 多端口横向扫描（2026-08-25 新增，端口无关）。
 # 动机：横向轴只看 HIGH_RISK_PORTS 白名单，纵向轴只看 <=1024 端口，两者都覆盖不到
 # 「拿一份自定义端口清单去横扫整段托管商网段」这种最常见的扫描器行为。实测 07-31~08-24
-# 数据里，USCOX1 10.10.20.26/10.10.20.18（08-07）在按 40~60 分钟周期对 38.x / 142.202.48.x /
-# 167.88.6x.x / 172.99.19x.x 反复扫 2375/2376/5601/6697/7001/8118/800-812/8881/9101 等端口，
+# 数据里，有 origin 在按 40~60 分钟周期对几段托管商网段反复扫 2375/2376/5601/6697/7001/8118/800-812/8881/9101 等端口，
 # 旧引擎整台节点判「恶意 0 / 可疑 0 / 干净 12」——完全漏报。
 #
 # 判据不看具体端口是什么，只看**形状**：扫描器会拿同一份端口清单套用到很多台 IP 上，
@@ -150,13 +150,13 @@ MULTIPORT_MALICIOUS = 20      # → 恶意
 # 在这个以代理业务为主的数据集里「一台 origin 连很多 IP 的很多非常规端口」这个形状
 # 本身是二义的——它同时是扫描器的形状，也是代理/机场客户端的形状。实测被误框进来的
 # 良性流量有两类：
-#   A) 端口映射网关：每台网关 IP 各自独占一段**连号**端口（66.51.64.29→8531-8541、
-#      66.51.64.26→8561-8573、66.51.64.34→8621-8630），一个端口对应一个后端出口；
+#   A) 端口映射网关：每台网关 IP 各自独占一段**连号**端口（如 8531-8541、
+#      8561-8573、8621-8630 各归一台网关），一个端口对应一个后端出口；
 #   B) 机场订阅节点：端口不连号，但每个 (IP,端口) 连上百次、铺满十几小时，是持续关系。
 # 试过而**无效**的判别量（都实测过，别再走一遍）：跨目标端口集的核心端口占比、
 # 平均 pairwise Jaccard、目标 IP 的 /24 聚集度——真扫描与代理池在这三个量上完全重叠
-# （例如 TWTBC1 的 Jaccard 0.329 落在真扫描的 0.297~0.392 区间内；MX-ALTN 的网关全在
-# 66.51.64.0/24，比扫描器还集中）。
+# （例如某代理池的 Jaccard 0.329 落在真扫描的 0.297~0.392 区间内；某代理网关群全在
+# 同一个 /24，比扫描器还集中）。
 # 真正有效的是**端口语义**：扫描器打的是可利用服务（2375/2376/3389/4444/5601/6697/7001），
 # 代理池打的是任意映射端口（8501-8700、20004-20129、30804-30845）。所以本轴虽然仍是
 # 「端口无关」的形状判定，但要求端口集里至少有 MULTIPORT_MIN_HIGHRISK 个已知高危服务端口
@@ -165,6 +165,511 @@ MULTIPORT_MALICIOUS = 20      # → 恶意
 MULTIPORT_MAX_HITS = 5        # 单个 (IP,端口) 命中超过此值 → 持续关系而非探测，不计入
 MULTIPORT_MAX_RUN = 5         # 单台 IP 的端口集里最长连号达到此值 → 端口映射网关，整台排除
 MULTIPORT_MIN_HIGHRISK = 2    # 复用端口集里至少要有这么多个 HIGH_RISK_PORTS（语义锚点）
+
+
+# ===================== v1.3.0 新增：四条「常见端口/高位端口」扫描轴 =====================
+# 动机（2026-11-01~12-01 共 31 天全量归档的人工判读）：横向轴只看 HIGH_RISK_PORTS、纵向轴只看
+# <=1024 端口、多端口轴又剔除 COMMON_SERVICE_PORTS，三者叠加后 80/443/993 等「常见服务端口」
+# 上的扫描，以及只打高位端口的顺序端口扫描，对引擎完全不可见。下面四条轴各自针对一种已在
+# 真实数据里确认的形状，且都用结构特征（/16、/24、连号）而不是单纯的「IP 数多」来判定——
+# 在这个以代理业务为主的机队里，「连很多 IP 的 443」本身是常态（info 侧 443 端口单日扇出
+# p90=149、p99=946），拿 IP 数当信号必然误杀。
+
+def _is_reserved_v4(ip):
+    """非公网 / 常被当作内网或 fake-ip 使用的网段。局域网发现流量（NetBIOS、LocalSend）漏进代理后
+    会把 198.18.0.0/24、26.x（Radmin VPN）整段扫一遍，形状和 /24 横扫一模一样，必须先排除。"""
+    a, b = (int(x) for x in ip.split(".")[:2])
+    return (a in (0, 10, 26, 127) or a >= 224 or (a == 100 and 64 <= b <= 127)
+            or (a == 172 and 16 <= b <= 47) or (a == 192 and b == 168)
+            or (a == 198 and b in (18, 19)) or (a == 169 and b == 254))
+
+
+def _ip_int(ip):
+    a, b, c, d = (int(x) for x in ip.split("."))
+    return (a << 24) | (b << 16) | (c << 8) | d
+
+
+# Cloudflare 网段（静态表，保持脚本纯离线）。前 15 段取自 CF 官方公布的 IPv4 列表；
+# 104.16.0.0/12 比官方的 104.16.0.0/13 + 104.24.0.0/14 多出 104.28~104.31——实测优选工具会把这四个
+# /16 连同官方段一起按「每 /24 一个 IP」扫，只按官方列表会把占比算低（NGSH1 11-20 只剩 69%）。
+# 【未核实】这四个 /16 的归属没有查证过，是按扫描形状与官方段连续这两点推断并入的。
+# 仅用于给「网段抽样扫描」打标签/定级，不参与是否触发。
+_CF_NETS = [(_ip_int(n), bits) for n, bits in (
+    ("173.245.48.0", 20), ("103.21.244.0", 22), ("103.22.200.0", 22), ("103.31.4.0", 22),
+    ("141.101.64.0", 18), ("108.162.192.0", 18), ("190.93.240.0", 20), ("188.114.96.0", 20),
+    ("197.234.240.0", 22), ("198.41.128.0", 17), ("162.158.0.0", 15), ("104.16.0.0", 12),
+    ("172.64.0.0", 13), ("131.0.72.0", 22),
+)]
+
+
+def _is_cloudflare(ip):
+    v = _ip_int(ip)
+    return any((v >> (32 - bits)) == (net >> (32 - bits)) for net, bits in _CF_NETS)
+
+
+# 横向高危端口轴的两条目标过滤（v1.3.0，由对既有告警的逐条复核得出）。
+#
+# (1) 大厂**服务**网段不算扫描目标。实测端口 445 有两条误报：目标 64%~100% 是 Google / Cloudflare /
+#     Fastly 的服务 IP——这些地址根本不提供 SMB，不可能是 SMB 蠕虫在挑的目标，更像 Windows 把网址当成
+#     网络共享路径去试。互联网范围的真扫描偶尔也会扫到这些段，但只占零头，剔掉不影响其余目标达线。
+#     【只收「服务」网段，不收「云主机」网段】34.x/35.x(GCP)、AWS EC2、Azure、Akamai/Linode 上跑的是
+#     客户自己的主机，正是扫描者的目标，绝不能放进来。本表按公开资料凭记忆写成，未逐段核实。
+_BIG_SERVICE_NETS = _CF_NETS + [(_ip_int(n), bits) for n, bits in (
+    # Google 前端
+    ("142.250.0.0", 15), ("172.217.0.0", 16), ("172.253.0.0", 16), ("74.125.0.0", 16),
+    ("64.233.160.0", 19), ("108.177.0.0", 17), ("173.194.0.0", 16), ("216.58.192.0", 19),
+    ("209.85.128.0", 17), ("192.178.0.0", 15),
+    # Fastly
+    ("151.101.0.0", 16), ("199.232.0.0", 16), ("146.75.0.0", 16),
+    # Telegram（裸 IP、无 SNI 的典型）
+    ("149.154.160.0", 20), ("91.108.4.0", 22), ("91.108.8.0", 22), ("91.108.12.0", 22),
+    ("91.108.16.0", 22), ("91.108.20.0", 22), ("91.108.56.0", 22), ("91.105.192.0", 23),
+    # Apple / Meta
+    ("17.0.0.0", 8), ("157.240.0.0", 16), ("31.13.64.0", 18), ("57.144.0.0", 14),
+    # 代码托管的 SSH 入口：git 走 SSH 会让端口 22 的目标数虚高。实测两条「SSH 扇出 8 台」的可疑告警，
+    # 目标其实是 GitLab(172.65.251.78，在 Cloudflare 段内) + GitHub + Bitbucket。
+    ("140.82.112.0", 20), ("192.30.252.0", 22), ("104.192.136.0", 21),
+)]
+
+
+def _is_big_service(ip):
+    v = _ip_int(ip)
+    return any((v >> (32 - bits)) == (net >> (32 - bits)) for net, bits in _BIG_SERVICE_NETS)
+
+
+# (2) 当天被该 origin 连了 >= 这么多个不同端口的目标，不计入横向轴。这种目标要么是全端口扫描的
+#     对象（由 vert / portseq 轴负责，在横向轴里再报一遍只是重复），要么是端口跳跃 / P2P 对端——
+#     实测某 origin 对 10 台固定对端每天各连 3000~4000 个随机端口，37215 只是碰巧落在其中，
+#     却被判成「华为路由器漏洞端口横向扫描」。既有 67 条 info 横向告警里有 7 条受此影响。
+HORIZ_HEAVY_TARGET_PORTS = 100
+
+
+# 「低命中」= 探测而非使用。扫描目标绝大多数只被连 1-2 次；持续关系会连几十上百次。
+SCAN_LOWHIT_MAX = 3
+SCAN_LOWHIT_SHARE = 0.9
+
+# (a) 邮件端口撒网（邮箱撞库 / 群发）。按 **/16 去重**计数而不是按 IP：正常的多账号邮件客户端
+# 连的是 Gmail/Outlook 等少数几家的 IP 池，IP 可以有几十个但 /16 只有十来个（实测良性上限 16）；
+# 撞库工具连的是成百上千家互不相关的邮件服务器。实测某 origin 单日 993 端口 4577 台、
+# 143 端口 2560 台、分布在 2778 个 /16，连续 9 天，旧引擎只给了「域名过散」INFO。
+# 20~39 是灰区（实测 8 个 origin-day，含偶发的小规模 SMTP 探测），不报。
+MAIL_PORTS = {25, 110, 143, 465, 587, 993, 995}
+MAIL_SPRAY_SUSPICIOUS = 40     # 邮件端口目标覆盖 >= 这么多个 /16 → 可疑
+MAIL_SPRAY_MALICIOUS = 150     # → 恶意
+
+# (b) 网段抽样扫描：单一端口上，目标「每个 /24 只取一个 IP」且集中在少数 /16 内——这是按 CIDR
+# 列表逐段抽样的扫描器指纹（CloudflareSpeedTest 类优选工具正是每 /24 随机取一个 IP）。实测命中的
+# 10 个 origin-day 里，198.41.128.0/17 恰好 128 个 IP、141.101.64.0/18 恰好 64 个、各 /20 恰好
+# 16 个——与网段内 /24 数精确相等，正常上网不可能产生。
+# 目标 >= NETSAMPLE_CDN_SHARE 落在 Cloudflare 段 → 判 INFO（优选 IP，性质接近 P2P 标记：ToS 关注
+# 而非攻击）；否则是对其它网段的同形状抽样扫描 → SUSPICIOUS。
+# 【时间只进文案不进门槛】这类扫描 95% 的目标落在十几秒内，是很强的佐证；但单次命中的行没有
+# 时间戳（上游只给 >=2 次命中的行打时间），而扫描恰恰大多是单次命中，拿时间当门槛会漏掉
+# 整条（实测 MYCD1 11-05：1622 个目标里 1611 个无时间戳）。
+NETSAMPLE_MIN_IPS = 150        # 单端口目标 IP 数下限
+NETSAMPLE_MIN_U24 = 0.9        # /24 数 ÷ IP 数 >= 此值 ≈ 每个 /24 只取一个 IP
+NETSAMPLE_MIN_IPS_PER_16 = 8   # IP 数 ÷ /16 数 >= 此值：很多 /24 挤在少数 /16 里 = 按网段枚举
+NETSAMPLE_CDN_SHARE = 0.8      # 目标落在 Cloudflare 段的占比 >= 此值 → 标为优选 IP（INFO）
+
+# (c) /24 整段横扫：同一端口、同一 /24 内打了 >= SWEEP_MIN_HOSTS 台且几乎都是低命中。
+# 【门槛不能低于 ~120】Apple 的 17.248.x 单个 /24 正常访问就能到 117 台（iCloud），Akamai 的
+# 23.50.131.0/24 到 110 台——但它们是反复访问（低命中占比 0~0.8），和「每台打一次」分得开。
+# 150 + 低命中 0.9 两个条件叠加后，31 天只剩一例：某 origin 把一个 /24 的 254 台全扫
+# 了 443 这一例。局域网发现端口与非公网段先行排除（见 _is_reserved_v4）。
+SWEEP_MIN_HOSTS = 150
+LAN_DISCOVERY_PORTS = {137, 138, 1900, 3702, 5353, 5355, 53317}
+
+# (d) 单目标顺序端口扫描（不限 1024 以内）：同一台 IP 上出现 >= PORTSEQ_MIN_RUN 个**连号**端口、
+# 且绝大多数只命中 1-2 次。纵向轴只数 <=1024 的端口，扫描者若从高位端口段扫起就整条漏报——
+# 实测有四个节点上的 origin 同一天对同一个目标顺序扫高位端口（连号 1212/646/325/300），
+# 旧引擎四条全判干净。
+# 【为什么用「连号」而不是「端口总数」】单 IP 上几百上千个高位端口在本机队里大多是良性的：
+# 轮换代理网关（单个目标 2356 个端口、连续 5 天）、端口跳跃/P2P（对固定 10 台
+# 每天各 4000 个端口、连续 3 天，最长连号只有 1）。它们端口多但不连号，或连号但反复命中
+# （实测连号 105~230，低命中占比仅 0.1~0.4）。连号 + 低命中两条同时成立的只有顺序扫描。
+# README §5.8 里的端口映射网关连号只到十几个，离 200 很远。
+PORTSEQ_MIN_RUN = 200
+PORTSEQ_MALICIOUS_RUN = 1000
+PORTSEQ_LOWHIT_SHARE = 0.8
+
+
+# (e) 带宽变现 / 代理出口软件（proxyware）。与 mining 同类：对精确特征串清单做子串匹配。
+# 这类软件把本机带宽卖给第三方当代理出口，**买家的流量会从这台机器的 IP 出去**。实测这正是本机队
+# 邮箱撞库流量的来源：某 origin 在月初两周完全正常（日均约 100 个 IP、零邮件端口），
+# 11-15 开始连 traffmonetizer 的当天邮件目标就到了 1100 个 /16，11-23 两者同时消失；另一台
+# 另一账号的 origin 同样是同一天起开始撒网；另有两台在连 packetstream 的三天里
+# 恰好各出现一次撒网。也就是说，扫描轴抓到的「攻击」可能不是客户本人发的，而是买家借道——
+# 处置方式不同（禁的是这类软件），所以要单独成轴，并在同日的扫描类 finding 上加注。
+# 【判定依据是「客户端端点」，不是品牌名】同一个品牌下，官网首页（任何人都可能点开看一眼）和
+# 客户端程序才会连的端点是不同的主机名。实测 31 天里出现过的客户端端点见下表；只有连到这些端点
+# 才算「这台机器在跑卖带宽软件」。服务条款禁止 → 直接判 MALICIOUS（2026-12 运营方明确要求）。
+#   - 客户端端点**命中即判 MALICIOUS**，不设次数门槛、不分「运行中 / 零星」两档，也不要求人工复核
+#     （2026-12 运营方明确要求：卖带宽的直接判恶意）。早先版本把当日 1~2 次的归为 SUSPICIOUS，已取消。
+#   - 只碰过品牌官网/面板、没有碰任何客户端端点 → INFO（有人看过网站，不是在跑）
+# 【实测校准】traffmonetizer 的 c1.* 心跳很低（某 origin 连续 11 天、每天最多 6 次），所以门槛不能高；
+# packetstream / earn.fm / mysterium 一跑起来就是每天几百到几千次。
+# 【清单只收卖方软件】iproyal、webshare、oxylabs 以及 dataimpulse 的官网 / 控制台是代理的**买方**服务，客户买代理
+# 自用不违规，不在此列；'l-cdn'、'theta'、'streamr'、'salad'、'meson'、'wynd' 试过，
+# 会撞上大量无关域名，别加回来。末尾三个（honeygain / pawns / repocket）在数据里**未出现过**，
+# 端点名是按公开资料写的，未经实测。
+# 【Grass / Gradient 已移除，不要加回来】2026-12 运营方判定误杀太大：它们是浏览器插件形态，装在终端用户的
+# 浏览器里，多用户代理和共享网关上零星出现很正常；31 天里靠它们判恶意的有十几台，多数全天只有 1~4 次，
+# 且 `prism-cf.grass.io` 是否客户端端点从未得到实物印证。曾用的特征串：director.getgrass.io、
+# director.grass.io、prism-cf.grass.io、prism-canary-cf.grass.io、api.gradient.network。
+# 【弱口令代理被扫 → 别人借道跑卖带宽】实测 2 个账号的 traffmonetizer / dataimpulse / wipter / 9hits 流量，
+# 磁盘上找不到任何客户端：用户在实例里开了**弱口令的公网 SOCKS5**，被人扫到后当作上游代理，
+# 在别处的设备上跑这些客户端，出口就成了本机队的 IP（两个账号同一天开始，即同一个人扫到了两个开放代理）。
+# 日志里与本机自己装客户端完全一样，按运营方规则同样判恶意；处置上应让用户关掉或加固该代理。
+PROXYWARE_CLIENT_ENDPOINTS = (
+    ("traffmonetizer", "c1.traffmonetizer."), ("traffmonetizer", "blnc.traffmonetizer."),
+    ("traffmonetizer", "data.traffmonetizer."),
+    ("packetstream", "api.packetstream.io"),
+    # DataImpulse 的供应端（卖方）客户端端点。注意它的官网 / 控制台（dataimpulse.com、app.、data.）是**买方**
+    # 用的，不在此列。实测命中 c1.dataimpulse.net 的 9 台里 8 台同时在跑 packetstream / traffmonetizer /
+    # earn.fm / wipter 等，并与它们同进同退，确认是卖带宽客户端。2026-12 运营方确认列入。
+    ("dataimpulse", "c1.dataimpulse.net"),
+    ("earn.fm", "socket-prod.earn.fm"), ("earn.fm", "socket-backup.earn.fm"),
+    ("mysterium", "quality.mysterium.network"), ("mysterium", "location.mysterium.network"),
+    ("mysterium", "discovery.mysterium.network"), ("mysterium", "transactor.mysterium.network"),
+    ("mysterium", "trust.mysterium.network"), ("mysterium", "hermes"),
+    ("earnapp", "client.earnapp.com"),
+    # Bright Data SDK（EarnApp 及各种「嵌在 App 里把设备变成代理出口」的组件）。磁盘取证确证过一个改了名的
+    # 进程实为 EarnApp，日志里表现为每天一次的 clientsdk 心跳（间隔几乎正好 24 小时），
+    # 比只在注册时出现的 client.earnapp.com 可靠得多。早先因「也嵌在普通 App 里、共享网关上会零星出现」而
+    # 排除；2026-12 运营方确认：嵌在 App 里同样是把出口卖给第三方，一并判恶意（共享网关因此会被带进来）。
+    ("bright-sdk", "clientsdk.bright-sdk.com"), ("bright-sdk", "proxyjs.bright-sdk.com"),
+    ("bright-sdk", "perr.bright-sdk.com"), ("bright-sdk", "brdtest.com"),
+    ("bright-sdk", "clientsdk.luminati-china."), ("bright-sdk", "perr.luminati-china."),
+    # 安装包下载地址（运营方 2026-12 要求列入）：实测只在一个确证跑 EarnApp 的账号的两台出口机上出现过，
+    # 一台连主 CDN、一台连 BunnyCDN 上的备用地址。
+    ("earnapp", "cdn.earnapp.com"), ("earnapp", "cdn-earnapp.b-cdn.net"),
+    ("wipter", "device-tunnel.production.wipter"),
+    # 9Hits（流量交换 / 刷访问量的客户端）。严格说不是卖带宽，但同样把本机 IP 交给第三方用来刷流量，
+    # 运营方 2026-12 要求一并列入。实测只出现在两台被人当上游代理利用的机器上（见下方「弱口令代理被扫」说明）。
+    ("9hits", "api.9hits.com"),
+    ("honeygain", "api.honeygain.com"), ("pawns", "api.pawns.app"), ("repocket", "api.repocket."),
+)
+# 品牌特征串：用于识别「只访问过官网」（INFO），以及限定上面 'hermes' 这种短特征串的作用域。
+PROXYWARE_BRAND_HINTS = (
+    "traffmonetizer", "packetstream", "mysterium.network", "earn.fm", "earnapp", "honeygain",
+    "pawns.app", "repocket", "peer2profit", "wipter", "c1.dataimpulse.net", "9hits.com", "bright-sdk.com", "brdtest.com", "luminati-china.",
+)
+
+# ---- Sentinel dVPN 节点（v1.3.0，磁盘取证确证后加入）----
+# 另一种卖带宽：把机器注册成去中心化 VPN 的出口节点。实测进了连接日志的节点全月都在轮询下面这组地址，
+# （运行方式常做伪装，磁盘上不一定好认，日志里的 RPC 轮询则很稳定）
+# 每台每天约 600 次。地址取自节点配置文件 config.toml 的 RPC 列表，不是从日志反推的。
+# 【为什么单独设量的门槛】这些是 Sentinel 链的公共 RPC，普通用户用 dVPN **客户端**时也会访问，命中即判会
+# 误伤（节点是 7×24 轮询，约 600 次/天，客户端只是零星几次）。初版据此设了门槛；运营方要求命中即判恶意，
+# 门槛已降为 1。
+# 168.119.64.123:26657 是配置里唯一的裸 IP 端点（Tendermint RPC），proxyware 其它品牌都只有域名。
+SENTINEL_RPC_DOMAINS = (
+    "rpc.sentinel.co", "rpc-fast-1.sentinel.co", "rpc.sentineldao.com",
+    "sentinel-rpc.publicnode.com", "rpc-sentinel.busurnode.com", "rpc.mathnodes.com",
+    # 下面这个不在取证读到的 config.toml 里，但日志里与上面几个由同一批 origin 访问（8 个，2299 次），
+    # 是同一家 RPC 提供方的全节点入口。
+    "fullrpc-sentinel.busurnode.com",
+    # 节点配置里查币价用的接口，按运营方要求纳入（31 天只出现过 5 次，影响可忽略）。
+    "lcd.osmosis.zone",
+    # 【Keplr 的两个接口已移除，不要加回来】rpc-sentinel.keplr.app / lcd-sentinel.keplr.app 是 Keplr 多链钱包
+    # 自动轮询的接口：装了钱包就会访问，与是否跑节点、甚至是否用过这个 VPN 都无关。曾短暂纳入，实测把一个
+    # 只是在用 OKX / Unisat / 币安钱包做链上操作的用户判成了恶意（该 origin 对节点 RPC 与 168.119.64.123
+    # 一次都没碰过），并让一台共享网关多出十几天。2026-12 运营方确认移除。
+)
+# 按域名后缀匹配的相关域名（同样按运营方要求纳入）。实测几乎只出现在跑 Sentinel 节点的那个账号的机器上，
+# 推测是基于 Sentinel 的某个 VPN 应用（买家连上节点后产生的流量），未经验证。
+SENTINEL_RELATED_SUFFIXES = ("shield-way.com", "dvpnsdk.com", "byteconnect.io")
+# 名字里带 sentinel 但完全无关、绝不能按子串匹配进来的：sentinel.openai.com（OpenAI 风控，258 个 origin）、
+# sentinelone.com、sentinelapi.vivo.com.cn 等。所以上面全部是完整域名或明确后缀，不做「包含 sentinel」的匹配。
+SENTINEL_RPC_IP_ENDPOINTS = {("168.119.64.123", 26657)}
+SENTINEL_NODE_MIN_HITS = 1   # 运营方要求：命中即判恶意（初版为 100，并设有「少量 RPC → INFO」一档，已取消）
+
+
+
+def _proxyware_class(host):
+    """返回 (类别, 品牌)：类别为 'client'（客户端端点）/ 'site'（仅品牌官网）；无关域名返回 None。"""
+    low = host.lower()
+    if not any(b in low for b in PROXYWARE_BRAND_HINTS):
+        return None
+    for brand, ep in PROXYWARE_CLIENT_ENDPOINTS:
+        if ep in low:
+            return ("client", brand)
+    for b in PROXYWARE_BRAND_HINTS:
+        if b in low:
+            return ("site", b.strip("."))
+    return None
+
+
+# (f) 按形状判定的 P2P。原 torrent 轴只认 6881-6889 等固定端口，而现代 BT / 网盘离线下载 / PCDN
+# 的对端端口是随机高位端口。实测「单日 >=300 个只连 1-2 次的高位端口目标」共 162 个 origin-day，
+# 固定端口法只标出 79 个（49%）；最大的一例单日 1.1 万个住宅 IP，同日有
+# pikpak 离线下载与 BT tracker。判据：目标多 + **端口分散**（不同端口数也要多）。
+# 端口分散这一条是为了排除「同一个应用端口连很多 IP」的 App 流量（实测 50008/50009 上 600 多个
+# IP 但只有 6 个不同端口，是字节系的服务端口，不是 P2P）。
+P2P_SHAPE_MIN_PORT = 10000
+P2P_SHAPE_MIN_PEERS = 300
+P2P_SHAPE_MIN_PORTS = 100
+
+# 扫描类轴：命中 proxyware 的 origin 在这些轴上的 finding 会被加注「可能是借道流量」。
+_SCAN_AXES = ("horiz", "vert", "multiport", "mail_spray", "netsample", "subnet_sweep", "portseq")
+
+
+def annotate_proxyware(findings):
+    """同一 origin 当日既有 proxyware 又有扫描类 finding 时，在后者的 reason 末尾加注。不改级别。"""
+    pw = [f for f in findings if f["axis"] == "proxyware"]
+    if not pw:
+        return findings
+    names = "、".join(sorted(pw[0]["key_set"]))
+    for f in findings:
+        if f["axis"] in _SCAN_AXES:
+            f["reason"] += (f" 【注意】该 origin 当日同时有带宽变现/代理出口软件的流量从本机出去（{names}），"
+                            f"上述流量很可能是该软件的买家借这台机器的出口发出的，而非客户本人操作（软件可能在本机，也可能在本机代理的下游用户那里）；"
+                            f"处置上应先要求停用该软件。")
+    return findings
+
+
+def apply_cross_node(all_findings):
+    """跨节点同目标关联（在 apply_cross_day 之后调用）。同一个公网 IP 被 >=2 个不同节点上的 origin
+    做端口扫描（vert / portseq），实测三次都是同一个账号在多台机器上协同
+    （一个账号的三台对两个目标先后扫描；另一账号的四台同一天扫同一目标）。引擎不知道账号，
+    但一个冷门 IP 被两台互不相干的客户机在几天内各自全端口扫描，巧合的可能性很小。
+    命中则加注，并把仍停在 SUSPICIOUS 的那几条升为 MALICIOUS。"""
+    seen = defaultdict(set)   # target ip -> {(server, origin)}
+    for (date, server, oip), flist in all_findings.items():
+        for f in flist:
+            if f["axis"] in ("vert", "portseq") and f.get("final_sev") in ("SUSPICIOUS", "MALICIOUS"):
+                seen[f["target"]].add((server, oip))
+    for (date, server, oip), flist in all_findings.items():
+        for f in flist:
+            if f["axis"] not in ("vert", "portseq") or f.get("final_sev") not in ("SUSPICIOUS", "MALICIOUS"):
+                continue
+            nodes = sorted({s for s, _o in seen[f["target"]]})
+            if len(nodes) < 2:
+                continue
+            note = (f"跨节点同目标：{f['target']} 在已加载的日期内被 {len(nodes)} 个不同节点上的 origin"
+                    f"（{', '.join(nodes)}）各自做过端口扫描——是多台机器协同扫描同一目标。")
+            if f["final_sev"] == "SUSPICIOUS":
+                f["final_sev"] = "MALICIOUS"
+                note += "据此由可疑升级为恶意。"
+            f["repeat_note"] = ((f.get("repeat_note") or "") + " " + note).strip()
+    return all_findings
+
+
+def _fmt_hms(s):
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _burst_desc(dlist):
+    """带时间戳的目的地里，90% 的首次命中落在多窄的窗口内。仅用于丰富 reason 文案。"""
+    firsts = sorted(d.first_s for d in dlist if d.first_s is not None)
+    if len(firsts) < 20:
+        return ""
+    k = int(len(firsts) * 0.9)
+    width, start = min((firsts[i + k - 1] - firsts[i], firsts[i]) for i in range(len(firsts) - k + 1))
+    return (f" 时间分布：{len(firsts)} 个带时间戳的目标里，90% 的首次命中集中在 {_fmt_hms(start)} 起的"
+            f" {width} 秒内（单次命中的目标无时间戳，仅供参考，不参与判定）。")
+
+
+def analyze_scan_shapes(dests):
+    """v1.3.0 新增的四条扫描轴，warning / info 两个引擎共用同一份逻辑。只看公网 IPv4 目的地。"""
+    findings = []
+    v4 = [d for d in dests if is_ipv4(d.host) and not _is_reserved_v4(d.host)]
+    by_port = defaultdict(list)
+    by_ip = defaultdict(list)
+    for d in v4:
+        by_port[d.port].append(d)
+        by_ip[d.host].append(d)
+
+    # (e) 带宽变现 / 代理出口软件
+    pw_client = defaultdict(int)   # 品牌 -> 客户端端点命中数
+    pw_hosts = defaultdict(int)    # 具体主机名 -> 命中数（写进报告，方便复核）
+    pw_site = defaultdict(int)
+    sentinel_hits = 0
+    sentinel_hosts = defaultdict(int)
+    for d in dests:
+        low_host = d.host.lower()
+        if ((d.host, d.port) in SENTINEL_RPC_IP_ENDPOINTS or low_host in SENTINEL_RPC_DOMAINS
+                or any(low_host == sfx or low_host.endswith("." + sfx) for sfx in SENTINEL_RELATED_SUFFIXES)):
+            sentinel_hits += d.count
+            sentinel_hosts[f"{low_host}:{d.port}"] += d.count
+            continue
+        if is_ipv4(d.host):
+            continue
+        cls = _proxyware_class(d.host)
+        if cls is None:
+            continue
+        if cls[0] == "client":
+            pw_client[cls[1]] += d.count
+            pw_hosts[f"{d.host.lower()}:{d.port}"] += d.count
+        else:
+            pw_site[cls[1]] += d.count
+    if sentinel_hits >= SENTINEL_NODE_MIN_HITS:
+        pw_client["sentinel-dvpn"] += sentinel_hits
+        for h, c in sentinel_hosts.items():
+            pw_hosts[h] += c
+    if pw_client:
+        total_pw = sum(pw_client.values())
+        listed = "、".join(f"{h}({c}次)" for h, c in sorted(pw_hosts.items(), key=lambda kv: -kv[1])[:6])
+        findings.append({
+            "axis": "proxyware", "port": None, "target": None,
+            "key_set": frozenset(pw_client), "sev": "MALICIOUS",
+            "kind": "threat",
+            "detail": f"  带宽变现/代理出口软件: {listed}",
+            "reason": (
+                f"该 origin 当日连接了带宽变现 / 代理出口软件的**客户端端点**：{listed}，合计 {total_pw} 次。"
+                f"这些端点只有客户端 / 节点程序会连（官网首页是另外的主机名），说明有这类程序的流量从这台机器出去，涉及"
+                f"{'、'.join(sorted(pw_client))}。这类软件把带宽卖给第三方当代理出口，买家的流量——包括"
+                f"撞库、扫描、刷量——会从这台机器的 IP 发出去，滥用投诉落在本机队头上。服务条款禁止，命中即判恶意。"
+                f"（无论软件装在本机，还是本机在给别人当代理、由下游用户在跑，出口都是本机队的 IP，处置相同；"
+                f"实测两种情况都出现过，日志里无法区分，也不需要区分。）"
+            ),
+        })
+    elif pw_site:
+        listed = "、".join(f"{h}({c}次)" for h, c in sorted(pw_site.items(), key=lambda kv: -kv[1]))
+        findings.append({
+            "axis": "proxyware_site", "port": None, "target": None,
+            "key_set": frozenset(pw_site), "sev": "INFO", "kind": "threat",
+            "detail": f"  带宽变现软件官网访问(信息级): {listed}",
+            "reason": (
+                f"该 origin 当日访问了带宽变现软件的品牌域名：{listed}，但**没有连任何客户端端点**——"
+                f"是有人打开过官网/面板，不是这台机器在跑客户端。归为 INFO，仅留痕；"
+                f"若后续出现客户端端点则会直接判恶意。"
+            ),
+        })
+
+    # (f) 按形状判定的 P2P（端口随机分散的大量一次性对端）
+    peers = [d for d in v4 if d.port >= P2P_SHAPE_MIN_PORT and d.count <= 2]
+    if len(peers) >= P2P_SHAPE_MIN_PEERS:
+        peer_ports = {d.port for d in peers}
+        if len(peer_ports) >= P2P_SHAPE_MIN_PORTS:
+            peer_ips = {d.host for d in peers}
+            n16 = len({ip.rsplit(".", 2)[0] for ip in peer_ips})
+            findings.append({
+                "axis": "p2p_shape", "port": None, "target": None,
+                "key_set": frozenset(["p2p_shape"]), "sev": "CLEAN", "kind": "torrent",
+                "detail": (f"  P2P(按形状): {len(peer_ips)} 个对端 IP、{len(peer_ports)} 个不同的高位端口，"
+                           f"各只连 1-2 次"),
+                "reason": (
+                    f"当日有 {len(peer_ips)} 个公网 IP（分布在 {n16} 个 /16）在 {len(peer_ports)} 个不同的高位端口"
+                    f"（≥{P2P_SHAPE_MIN_PORT}）上各只被连接 1-2 次。对端多、端口随机分散、每个只碰一下，是 P2P"
+                    f"（BT / 网盘离线下载 / PCDN）找对端的形状——固定端口法（6881-6889 等）看不到这类流量。"
+                    f"属服务条款关注点，不是安全威胁；端口分散这一条已排除「同一应用端口连很多 IP」的 App 流量。"
+                ),
+            })
+
+    # (a) 邮件端口撒网
+    mail = [d for d in v4 if d.port in MAIL_PORTS]
+    mail_16 = {d.host.rsplit(".", 2)[0] for d in mail}
+    if len(mail_16) >= MAIL_SPRAY_SUSPICIOUS:
+        mail_ips = {d.host for d in mail}
+        per_port = defaultdict(set)
+        for d in mail:
+            per_port[d.port].add(d.host)
+        ports_str = "、".join(f"{p} 端口 {len(s)} 台" for p, s in sorted(per_port.items(), key=lambda kv: -len(kv[1])))
+        sev = "MALICIOUS" if len(mail_16) >= MAIL_SPRAY_MALICIOUS else "SUSPICIOUS"
+        findings.append({
+            "axis": "mail_spray", "port": None, "target": None,
+            "key_set": frozenset(mail_16), "sev": sev, "kind": "threat",
+            "detail": (f"  邮件端口撒网: {len(mail_ips)} 台邮件服务器，分布在 {len(mail_16)} 个 /16"
+                       f"（{ports_str}）"),
+            "reason": (
+                f"该 origin 当日在邮件协议端口（SMTP/POP3/IMAP）上连接了 {len(mail_ips)} 台不同的公网主机，"
+                f"分布在 {len(mail_16)} 个互不相关的 /16 网段（{ports_str}）。正常邮件客户端——哪怕挂了很多"
+                f"账号——连的也只是少数几家邮件服务商的 IP 池，/16 数实测不超过 16 个；同时对上百家不相关的"
+                f"邮件服务器发起连接，是邮箱撞库（credential stuffing）/ 批量验证 / 群发的典型形状。"
+                f"按 /16 而非 IP 计数，是为了不把 Gmail/Outlook 这类大 IP 池误算成很多目标。"
+            ),
+        })
+
+    # (b) 网段抽样扫描 / (c) /24 整段横扫 —— 都按端口逐个看
+    for port, plist in sorted(by_port.items()):
+        if port in LAN_DISCOVERY_PORTS:
+            continue
+        n = len(plist)
+        if n >= NETSAMPLE_MIN_IPS:
+            n24 = len({d.host.rsplit(".", 1)[0] for d in plist})
+            n16 = len({d.host.rsplit(".", 2)[0] for d in plist})
+            low = sum(1 for d in plist if d.count <= SCAN_LOWHIT_MAX) / n
+            if (n24 / n >= NETSAMPLE_MIN_U24 and n / n16 >= NETSAMPLE_MIN_IPS_PER_16
+                    and low >= SCAN_LOWHIT_SHARE):
+                cf = sum(1 for d in plist if _is_cloudflare(d.host)) / n
+                is_cdn = cf >= NETSAMPLE_CDN_SHARE
+                shape = (f"端口 {port} 上 {n} 个公网 IP，分布在 {n24} 个 /24（几乎每个 /24 只取一个 IP）、"
+                         f"却只落在 {n16} 个 /16 内，{low:.0%} 的目标只命中 1-{SCAN_LOWHIT_MAX} 次")
+                if is_cdn:
+                    findings.append({
+                        "axis": "cdn_probe", "port": port, "target": None,
+                        "key_set": frozenset(["cdn_probe"]), "sev": "INFO", "kind": "threat",
+                        "detail": f"  Cloudflare 网段抽样探测(疑似优选 IP): {shape}，{cf:.0%} 落在 Cloudflare 段",
+                        "reason": (
+                            f"该 origin 当日{shape}，其中 {cf:.0%} 属于 Cloudflare 网段。「按 CIDR 列表逐个 /24 "
+                            f"随机抽一个 IP 探测」是 CloudflareSpeedTest 类优选 IP 工具的固定做法，正常上网不会"
+                            f"产生这种分布。意图通常是给自己的代理挑一个延迟低的 CF 入口，不是攻击，故归为 "
+                            f"INFO（性质接近 P2P 标记）；但它确实是一次上千目标的批量探测，是否允许由服务条款决定。"
+                            f"注意：本判定只能确认「对 CF 网段做了抽样探测」，用途是推断。" + _burst_desc(plist)
+                        ),
+                    })
+                else:
+                    findings.append({
+                        "axis": "netsample", "port": port, "target": None,
+                        "key_set": frozenset(d.host.rsplit(".", 2)[0] for d in plist),
+                        "sev": "SUSPICIOUS", "kind": "threat",
+                        "detail": f"  网段抽样扫描: {shape}",
+                        "reason": (
+                            f"该 origin 当日{shape}。「每个 /24 取一个 IP、逐段枚举少数几个大网段」是按 CIDR 列表"
+                            f"做抽样扫描的指纹，正常访问的目标会按服务聚集而不是按网段均匀铺开。目标只有 {cf:.0%} "
+                            f"在 Cloudflare 段，不是常见的优选 IP 行为，建议人工复核被扫的是谁的网段。"
+                            + _burst_desc(plist)
+                        ),
+                    })
+        by_24 = defaultdict(list)
+        for d in plist:
+            by_24[d.host.rsplit(".", 1)[0]].append(d)
+        for net, hosts in sorted(by_24.items()):
+            if len(hosts) < SWEEP_MIN_HOSTS:
+                continue
+            low = sum(1 for d in hosts if d.count <= SCAN_LOWHIT_MAX) / len(hosts)
+            if low < SCAN_LOWHIT_SHARE:
+                continue
+            findings.append({
+                "axis": "subnet_sweep", "port": port, "target": f"{net}.0/24",
+                "key_set": frozenset([f"{net}.0/24"]), "sev": "SUSPICIOUS", "kind": "threat",
+                "detail": f"  /24 整段横扫: {net}.0/24 内 {len(hosts)} 台主机的端口 {port}（{low:.0%} 只命中 1-{SCAN_LOWHIT_MAX} 次）",
+                "reason": (
+                    f"该 origin 当日对 {net}.0/24 这一个网段内的 {len(hosts)} 台主机（一个 /24 最多 254 台）"
+                    f"逐个连接了端口 {port}，其中 {low:.0%} 只命中 1-{SCAN_LOWHIT_MAX} 次。把一个网段从头到尾挨个"
+                    f"敲同一个端口是最朴素的横向扫描；大厂 CDN 的单个 /24 正常访问也能到一百来台（Apple iCloud "
+                    f"实测 117 台），但那是反复访问、达不到这个低命中占比，且门槛已设在其上方。" + _burst_desc(hosts)
+                ),
+            })
+
+    # (d) 单目标顺序端口扫描（不限 1024 以内）
+    for ip, dlist in sorted(by_ip.items()):
+        if len(dlist) < PORTSEQ_MIN_RUN:
+            continue
+        run = _longest_port_run({d.port for d in dlist})
+        if run < PORTSEQ_MIN_RUN:
+            continue
+        low = sum(1 for d in dlist if d.count <= 2) / len(dlist)
+        if low < PORTSEQ_LOWHIT_SHARE:
+            continue
+        ports = sorted(d.port for d in dlist)
+        sev = "MALICIOUS" if run >= PORTSEQ_MALICIOUS_RUN else "SUSPICIOUS"
+        findings.append({
+            "axis": "portseq", "port": None, "target": ip,
+            "key_set": frozenset([ip]), "sev": sev, "kind": "threat",
+            "detail": (f"  单目标顺序端口扫描: {ip} 共 {len(dlist)} 个端口（{ports[0]}-{ports[-1]}），"
+                       f"最长连号 {run} 个，{low:.0%} 只命中 1-2 次"),
+            "reason": (
+                f"该 origin 当日对单一公网 IP {ip} 连接了 {len(dlist)} 个不同端口（{ports[0]}-{ports[-1]}），"
+                f"其中有一段 {run} 个**连续编号**的端口，且 {low:.0%} 的端口只命中 1-2 次。按端口号顺序挨个敲、"
+                f"每个只试一下，是端口扫描器的行为；本轴不限 1024 以内，补的是纵向轴看不见的高位端口段。"
+                f"已排除两类良性形状：端口多但不连号的（轮换代理网关、端口跳跃、P2P），以及连号但反复命中的"
+                f"（端口映射网关上的持续会话）。" + _burst_desc(dlist)
+            ),
+        })
+
+    return findings
 
 
 def _longest_port_run(ports):
@@ -194,19 +699,26 @@ OPENAI_USAGE_DOMAINS = {
     "chat.openai.com", "chatgpt.com", "api.openai.com", "platform.openai.com",
     "ios.chat.openai.com", "android.chat.openai.com", "sora.chatgpt.com", "ws.chatgpt.com",
 }
-# 2026-08-25 下调 300 → 150：07-31~08-24 全量实测，单日鉴权域名命中数的最大值只有 251
-# （USWAVE1 08-09），门槛 300 已经高于整个总体的上限，等于这条轴被静默关闭——25 天 0 命中。
+# 2026-08-25 下调 300 → 150：07-31~08-24 全量实测，单日鉴权域名命中数的最大值只有 251，
+# 门槛 300 已经高于整个总体的上限，等于这条轴被静默关闭——25 天 0 命中。
 # 真正起判别作用的是下面的产品占比（≤5%），次数门槛只用来滤掉小样本；150 仍远超真人
 # 偶尔登录/刷新的量级（绝大多数 origin 在个位数到几十次），同时把 250 次/天规模的
 # 农场重新纳入视野。注：那个 251 次的 origin 产品域名命中近千次，占比远超 5%，不会被误判。
 OPENAI_AUTH_MIN_HITS = 150      # 当日鉴权域名合计次数门槛
 OPENAI_USAGE_MAX_RATIO = 0.05   # 产品域名次数占（鉴权+产品）总量的上限；超过此比例视为「有在正常使用」
-# 跨天真实使用核实：若同一 (server, origin IP) 在任意其它已加载日期的产品域名命中数
+# 跨天真实使用核实：若同一 (server, origin IP) 在前后 OPENAI_CROSSDAY_WINDOW_DAYS 天内的产品域名命中数
 # >= 此值，说明这是个真实在用产品的用户，当天 0%/低产品占比更可能是「当天只刷新了
 # token、没怎么聊天」，而不是从未用过产品的注册机——命中则把该轴判定降级为 WATCH。
 # 取值远高于偶发噪音（个别 CDN/共享代理误蹭到 1-2 次产品域名），远低于真实 farm
 # 案例（目前已确认的案例里，这些天从未出现过任何产品域名命中）。
 OPENAI_CROSSDAY_USAGE_MIN = 50
+# 【v1.3.0】跨天核实只看前后 OPENAI_CROSSDAY_WINDOW_DAYS 天，不再看「当月任意一天」。实测漏报：某 origin 月初
+# 有过正常使用，之后连续 10 天每天七八百到三千多次鉴权、产品使用几乎为 0（典型注册机形状），却因月初那几天
+# 的使用被整段降级为 WATCH。真实用户「偶尔一天只刷 token」时，前后几天总会有使用，窗口足以覆盖。
+OPENAI_CROSSDAY_WINDOW_DAYS = 3
+# OpenAI 的人机验证接口。注册 / 登录流程会大量访问它；正常使用中的重度用户几乎不碰（实测 1612 个日均产品
+# 访问 >=500 的 origin-day，其访问量与产品访问量之比中位数为 0）。故计入鉴权侧，而不是产品侧。
+OPENAI_SENTINEL_DOMAINS = {"sentinel.openai.com"}
 
 # 域名目的地分布过散：本引擎其它轴都不对域名计数（避免误杀 REALITY/SNI 借用流量），
 # 但「当天访问的不同域名多、且没有任何一个域名占主导」本身也是一种值得关注的模式——
@@ -236,15 +748,23 @@ DOMAIN_SCATTER_MAX_TOP_SHARE = 0.10  # 最大单域名次数占「全部域名�
 #
 # 【新规则】改看**持续速率**，这才是真正区分「狂敲」和「正常并发」的量：
 #   rate = count / (末次 - 首次)，即当日对该域名的平均每秒连接数。
-#   - app.wilsonmk.xyz: 399 次挤在 61 秒内 → 6.5 次/秒，真·重试风暴 → 命中；
+#   - 某个人站点的子域名: 399 次挤在 61 秒内 → 6.5 次/秒，真·重试风暴 → 命中；
 #   - browser.events.data.microsoft.com: 316/79930 ≈ 0.004 次/秒 → 不命中；
 #   - translate.googleapis.com: 35 次/9 秒（打开一个网页而已）→ 被 MIN_HITS 挡掉；
 #   - status.tdnsc.com / pby.es / derp7g.tailscale.com 这类 24h 保活（数万次）→
 #     摊到全天不到 1 次/秒 → 不命中。
 # 三个条件叠加后，正常浏览、遥测、保活、REALITY 心跳全部出局，只剩真正的
 # 「短时间内对单一域名持续高频连接」——重试风暴 / 暴力破解 / 刷接口。
-DOMAIN_STORM_MIN_HITS = 150      # 当日对单一域名的连接次数下限
-DOMAIN_STORM_MIN_RATE = 2.0      # 次/秒，count/(末次-首次) 的持续速率下限
+# 【v1.3.0 重新校准：2.0 次/秒 → 0.9，150 次 → 1000】上游节点 agent 在聚合时有一个去重：同一 origin 对
+# 同一目的地（同协议、同级别）距上一次保留的命中不足 1 秒的会被丢弃（已向节点端代码确认）。所以报告里的
+# 「次数」对每个目的地约封顶在 1 次/秒，速率几乎到不了 2.0——原门槛在现在的数据上等于把本轴关掉了：
+# 2026-11 的 31 天里 0 命中，而上面当作典型的那个重试风暴域名，在新数据里单日失败了 43014 次、持续 12 小时、
+# 速率 0.97，没被报出来。真实速率 >=1 次/秒的行为现在表现为「速率贴着 1.0」，故门槛改为 0.9。
+# 次数下限同步提到 1000：贴着上限跑十几分钟的接口轮询很常见（实测某 origin 每天对一个行情 API 轮询
+# 13 分钟、750 次、速率 0.92），那不是风暴。两个新门槛叠加后 31 天命中 2 条（warning 1、info 1）。
+# 去重不是绝对的：偶尔能见到同一秒 5 次的行（原因未查明，疑似一台节点上有多个代理实例），不影响本门槛。
+DOMAIN_STORM_MIN_HITS = 1000     # 当日对单一域名的连接次数下限
+DOMAIN_STORM_MIN_RATE = 0.9      # 次/秒，count/(末次-首次) 的持续速率下限（上游约封顶在 1.0）
 DOMAIN_STORM_MIN_SPAN_SEC = 20   # 时间跨度下限，排除「打开一个网页瞬间并发加载」
 
 # 挖矿池域名（2026-08-25 新增）。与 openai_auth 同属「对精确域名清单判定」的例外轴——
@@ -252,8 +772,8 @@ DOMAIN_STORM_MIN_SPAN_SEC = 20   # 时间跨度下限，排除「打开一个网
 #
 # 【必须区分「真在挖矿」和「只是打开了矿池官网」】本轴初版对任何命中都判 SUSPICIOUS 且
 # 不设次数门槛，实跑后发现 23 条命中**全部**是 443 端口、1-8 次——即
-# www.f2pool.com / static.f2pool.com / stratums.io / rvn.nanopool.org 的**网站**，
-# 是有人用浏览器看了矿池页面（UK-GUID2 几乎每天看一次，像在看自己的矿池面板），
+# 矿池的**官网**（www.f2pool.com 之类），是有人用浏览器看了矿池页面（某 origin 几乎每天看一次，
+# 像在看自己的矿池面板），
 # 不是这台机器在挖矿。真正的挖矿是 stratum 端口上的持久连接，命中数成千上万。
 # 所以按形状分两级：命中 stratum 端口、或量级达到持续会话 → SUSPICIOUS（真在挖）；
 # 只在 80/443 上零星访问 → INFO（信息级，仅说明有人关注矿池，不构成威胁告警）。
@@ -383,6 +903,88 @@ def effective_dests(origin):
     return ds
 
 
+# ---- CC / HTTP 洪泛的两条佐证（v1.3.0）----
+# domain_storm 只说明「对一个域名的连接贴着日志上限持续了很久」，它同时框住两种性质完全不同的东西：
+#   · 探针 / 客户端连不上自己的面板，每秒重试一次（实测某个人 ServerStatus 状态页，
+#     12 小时失败 43014 次）——无害；
+#   · 对外的 CC 攻击（实测某 origin：先对一个 dstat 类流量计数站每秒一次打了 11 分钟，
+#     随后对两个「惠民」域名及其源站 IP 持续打了 3 个多小时）。
+# 区分二者的两个特征，命中任一即把 domain_storm 由 SUSPICIOUS 升为 MALICIOUS：
+#   (1) 同一时间窗内还高频直连了 >= FLOOD_MIN_COTARGET_IPS 个 Web 端口上的**裸 IP**——同时打域名和它背后
+#       的源站 IP 是绕过 CDN 压源站的做法，正常访问和探针重试都只有域名一个目标。
+#       「同一时间窗」要求该 IP 的首末次命中都落在风暴窗口内（±FLOOD_WINDOW_SLACK_SEC）：全天都在连的
+#       固定目标（延迟监控清单、连通性探测）首末时间铺满全天，不会被算进来。
+#   (2) 当日访问了流量计数站（dstat 类，攻击者用来实时测量 / 展示发包能力）。
+# 流量计数站本身也单独成轴 attack_meter：>= ATTACK_METER_MIN_HITS 判 SUSPICIOUS，更少为 INFO。
+# 【条件 (1) 只在成功日志(info)里用，失败日志(warning)里必须关掉】失败日志里「很多目标在同一个窗口一起失败」反映的是
+# 这台机器的出口断了，不是攻击：实测上面那个状态页重试的反例，断网的 12 小时里它平时一直在连的三个探测 IP
+# 也一起失败、首末时间正好落在风暴窗口内，本条初版因此把它误升成了恶意。warning 引擎以
+# use_cotargets=False 调用；条件 (2) 两个引擎都保留。
+# 【样本量提醒】以上只有 1 个正样本（31 天里唯一命中 dstat 的 origin 就是它），门槛是按这一例和上面那个
+# 反例定的，没有更多数据可校准。
+FLOOD_WEB_PORTS = {80, 443, 8080, 8443}
+FLOOD_MIN_COTARGET_IPS = 2
+FLOOD_COTARGET_MIN_HITS = 50
+FLOOD_WINDOW_SLACK_SEC = 120
+ATTACK_METER_MIN_HITS = 50
+
+
+def _is_attack_meter(host):
+    """dstat 类流量计数站：某一级域名标签恰为 dstat，或以 dstatbot / dstat- 开头。
+    刻意不做子串匹配——adstats.*、bdstatic.com、ldstatic.com 都含 'dstat'，是无关的正常域名。"""
+    for label in host.lower().split("."):
+        if label == "dstat" or label.startswith("dstatbot") or label.startswith("dstat-"):
+            return True
+    return False
+
+
+def escalate_flood(findings, dests, use_cotargets=True):
+    """在 analyze_origin 末尾调用：加 attack_meter 轴，并按上面两条佐证升级 domain_storm。"""
+    meter = defaultdict(int)
+    for d in dests:
+        if not is_ipv4(d.host) and _is_attack_meter(d.host):
+            meter[d.host.lower()] += d.count
+    if meter:
+        total = sum(meter.values())
+        listed = "、".join(f"{h}({c}次)" for h, c in sorted(meter.items(), key=lambda kv: -kv[1]))
+        heavy = total >= ATTACK_METER_MIN_HITS
+        findings.append({
+            "axis": "attack_meter", "port": None, "target": None,
+            "key_set": frozenset(meter), "sev": "SUSPICIOUS" if heavy else "INFO", "kind": "threat",
+            "detail": f"  流量计数站(dstat 类): {listed}",
+            "reason": (
+                f"该 origin 当日连接了流量计数站：{listed}。这类站点实时显示自己收到的请求量，"
+                f"攻击者用它来测量和展示发包能力（先打计数站看数字，再转向真实目标）。"
+                + (f"当日 {total} 次已不是打开看一眼的量级，建议结合同日的高频目标一并复核。" if heavy else
+                   f"当日只有 {total} 次，更像是打开过页面，仅留痕。")
+            ),
+        })
+    for f in findings:
+        if f["axis"] != "domain_storm" or f["sev"] != "SUSPICIOUS":
+            continue
+        storm = next((d for d in dests if d.host == f["target"] and d.first_s is not None
+                      and d.count >= DOMAIN_STORM_MIN_HITS), None)
+        if storm is None:
+            continue
+        lo, hi = storm.first_s - FLOOD_WINDOW_SLACK_SEC, storm.last_s + FLOOD_WINDOW_SLACK_SEC
+        co = sorted({d.host for d in dests
+                     if is_ipv4(d.host) and d.port in FLOOD_WEB_PORTS and d.first_s is not None
+                     and d.count >= FLOOD_COTARGET_MIN_HITS and lo <= d.first_s and d.last_s <= hi})
+        why = []
+        if use_cotargets and len(co) >= FLOOD_MIN_COTARGET_IPS:
+            why.append(f"同一时间窗内还高频直连了 {len(co)} 个 Web 端口上的裸 IP（{', '.join(co[:4])}"
+                       f"{' 等' if len(co) > 4 else ''}），是同时打域名和源站 IP、绕过 CDN 压源站的做法")
+        if meter:
+            why.append("当日还连接了流量计数站（dstat 类）")
+        if why:
+            f["sev"] = "MALICIOUS"
+            f["detail"] += "；" + "；".join(w.split("，")[0] for w in why)
+            f["reason"] += (" 【升级为恶意】" + "；".join(why) + "。探针或客户端的重试风暴只会有域名一个目标，"
+                            "不会出现这两种情况——这是对外 CC / HTTP 洪泛的形状。注意上游对同一目的地约每秒只记 1 次，"
+                            "真实请求速率只会比这里显示的更高。")
+    return findings
+
+
 def analyze_origin(origin, fleet_shared_domains=frozenset(), fleet_shared=frozenset()):
     """返回 findings 列表；每个 finding 是一个 dict，尚未做跨天/机队调整。
     finding: {axis, port, target, key_set(frozenset,用于跨天Jaccard), sev,
@@ -404,6 +1006,9 @@ def analyze_origin(origin, fleet_shared_domains=frozenset(), fleet_shared=frozen
         if port in SHAREABLE_HIGH_RISK_PORTS:
             # 这些端口有正当的多客户共用用途，剔除机队共用的目的地后再看规模
             plist = [d for d in plist if (d.host, port) not in fleet_shared]
+        # v1.3.0：剔除大厂服务网段与「当天被连了海量端口」的目标（理由见两个常量处）
+        plist = [d for d in plist
+                 if len(by_ip[d.host]) < HORIZ_HEAVY_TARGET_PORTS and not _is_big_service(d.host)]
         if not plist:
             continue
         n_ips = len(plist)
@@ -539,6 +1144,10 @@ def analyze_origin(origin, fleet_shared_domains=frozenset(), fleet_shared=frozen
             ),
         })
 
+    # --- v1.3.0：常见端口 / 高位端口上的四条扫描轴（见 analyze_scan_shapes）---
+    findings.extend(analyze_scan_shapes(dests))
+    annotate_proxyware(findings)
+
     # --- 轴 3：P2P/BitTorrent（ToS 关注，非安全威胁）---
     bt_ips = set()
     for port in TORRENT_PORTS:
@@ -558,7 +1167,7 @@ def analyze_origin(origin, fleet_shared_domains=frozenset(), fleet_shared=frozen
         })
 
     # --- 轴 4：OpenAI/ChatGPT 鉴权滥用（注册机/账号农场）---
-    auth_hits = sum(d.count for d in dests if d.host in OPENAI_AUTH_DOMAINS)
+    auth_hits = sum(d.count for d in dests if d.host in OPENAI_AUTH_DOMAINS or d.host in OPENAI_SENTINEL_DOMAINS)
     usage_hits = sum(d.count for d in dests if d.host in OPENAI_USAGE_DOMAINS)
     if auth_hits >= OPENAI_AUTH_MIN_HITS:
         ratio = usage_hits / (auth_hits + usage_hits) if (auth_hits + usage_hits) else 0.0
@@ -685,6 +1294,7 @@ def analyze_origin(origin, fleet_shared_domains=frozenset(), fleet_shared=frozen
                 ),
             })
 
+    escalate_flood(findings, dests, use_cotargets=False)   # 失败日志：同窗口一起失败=断网，见常量处
     return findings
 
 
@@ -743,7 +1353,7 @@ def apply_cross_day(all_findings, all_dates, usage_by_day=None):
     避免首次出现那天因无历史可比而被误判可疑。
 
     openai_auth 轴单独处理：不参与上面的 novelty/streak 逻辑（鉴权域名本身是固定的
-    一两个域名，没有"目标"概念），而是核实同一 (server, origin IP) 在其它任意已加载
+    一两个域名，没有"目标"概念），而是核实同一 (server, origin IP) 在前后 OPENAI_CROSSDAY_WINDOW_DAYS 天内
     日期是否有过 >=OPENAI_CROSSDAY_USAGE_MIN 次真实产品域名访问——命中说明这是个真实
     用户，只是当天没怎么用产品，降级为 WATCH；否则维持原判。"""
     ordered = sorted(all_dates)
@@ -756,7 +1366,9 @@ def apply_cross_day(all_findings, all_dates, usage_by_day=None):
                 other = usage_by_day.get((server, oip), {})
                 best_day, best_usage = None, 0
                 for d2, uh in other.items():
-                    if d2 != date and uh > best_usage:
+                    if d2 == date or abs((_dt.date.fromisoformat(d2) - _dt.date.fromisoformat(date)).days) > OPENAI_CROSSDAY_WINDOW_DAYS:
+                        continue
+                    if uh > best_usage:
                         best_day, best_usage = d2, uh
                 if best_usage >= OPENAI_CROSSDAY_USAGE_MIN:
                     f["final_sev"] = "WATCH"
@@ -1057,6 +1669,7 @@ def main():
                 usage_by_day[(server, o.ip)][date] = uh
 
     apply_cross_day(all_findings, [d for d, _dp, _ps in loaded], usage_by_day)
+    apply_cross_node(all_findings)
 
     # 出每天每服务器报告
     fleet_rows = []  # (date, server, oip, sev, is_torrent)
@@ -1112,7 +1725,64 @@ def finding_trigger(f):
                 f"（命中 stratum 端口或 ≥{MINING_SESSION_MIN_HITS} 次持续会话）")
     if f["axis"] == "mining_web":
         return f"矿池网站访问（信息级，非挖矿）— {f['detail'].strip()}"
+    if f["axis"] == "attack_meter":
+        return f"{f['detail'].strip()}（当日 ≥{ATTACK_METER_MIN_HITS} 次判可疑，更少为信息级）"
+    if f["axis"] == "proxyware":
+        return f"{f['detail'].strip()}（客户端端点命中即判恶意）"
+    if f["axis"] == "proxyware_site":
+        return f"{f['detail'].strip()}（只访问品牌官网、未连客户端端点）"
+    if f["axis"] == "p2p_shape":
+        return (f"{f['detail'].strip()}（阈值 对端≥{P2P_SHAPE_MIN_PEERS} 且不同端口≥{P2P_SHAPE_MIN_PORTS}）")
+    if f["axis"] in ("mail_spray", "cdn_probe", "netsample", "subnet_sweep", "portseq"):
+        thr = {
+            "mail_spray": f"阈值 /16 数 可疑≥{MAIL_SPRAY_SUSPICIOUS}/恶意≥{MAIL_SPRAY_MALICIOUS}",
+            "cdn_probe": f"信息级；阈值 单端口≥{NETSAMPLE_MIN_IPS} 个 IP、每 /24 约一个、Cloudflare 段占比≥{NETSAMPLE_CDN_SHARE:.0%}",
+            "netsample": f"阈值 单端口≥{NETSAMPLE_MIN_IPS} 个 IP、每 /24 约一个、每 /16 ≥{NETSAMPLE_MIN_IPS_PER_16} 个",
+            "subnet_sweep": f"阈值 同一 /24 内≥{SWEEP_MIN_HOSTS} 台且低命中占比≥{SCAN_LOWHIT_SHARE:.0%}",
+            "portseq": f"阈值 连号端口 可疑≥{PORTSEQ_MIN_RUN}/恶意≥{PORTSEQ_MALICIOUS_RUN}",
+        }[f["axis"]]
+        return f"{f['detail'].strip()}（{thr}）"
     return f["axis"]
+
+
+_AXIS_LABEL = {
+    "horiz": "高危端口横扫", "vert": "单目标端口扫描", "multiport": "多端口横扫", "portseq": "顺序端口扫描",
+    "mail_spray": "邮件撒网", "netsample": "网段抽样扫描", "subnet_sweep": "/24 横扫", "cdn_probe": "CDN 抽样探测",
+    "proxyware": "卖带宽", "proxyware_site": "卖带宽官网", "domain_storm": "连接风暴", "attack_meter": "流量计数站",
+    "openai_auth": "OpenAI 注册机", "domain_scatter": "域名过散", "mining": "挖矿", "mining_web": "矿池网站",
+    "xref": "交叉比对",
+}
+
+
+def merged_overview(all_findings, levels=("MALICIOUS", "SUSPICIOUS")):
+    """按「节点-IP」合并多天：同一台机器只占一行，给出级别、天数、首末日期和触发原因（v1.3.0）。
+    逐日清单仍保留在下方；这里只是为了不让一台整月命中的机器淹没其余告警。"""
+    per = {}
+    for (date, server, oip), flist in all_findings.items():
+        threats = [f for f in flist if f["kind"] == "threat"]
+        sev = "CLEAN"
+        for f in threats:
+            sev = sev_max(sev, f["final_sev"])
+        if sev not in levels:
+            continue
+        e = per.setdefault((server, oip), {"sev": "CLEAN", "days": set(), "axes": defaultdict(int)})
+        e["sev"] = sev_max(e["sev"], sev)
+        e["days"].add(date)
+        for f in threats:
+            if f["final_sev"] in levels:
+                e["axes"][_AXIS_LABEL.get(f["axis"], f["axis"])] += 1
+    out = []
+    for lvl in levels:
+        rows = sorted(((k, v) for k, v in per.items() if v["sev"] == lvl), key=lambda kv: (-len(kv[1]["days"]), kv[0]))
+        out.append(f"===== 按机器合并：{lvl}（{len(rows)} 台；同一台机器多天只列一行，逐日明细见下方清单） =====")
+        if not rows:
+            out.append("  （无）")
+        for (server, oip), v in rows:
+            d = sorted(v["days"])
+            axes = "、".join(f"{a}×{n}" for a, n in sorted(v["axes"].items(), key=lambda kv: -kv[1]))
+            out.append(f"  {server} - {oip}  {len(d)} 天（{d[0]} ~ {d[-1]}）  {axes}")
+        out.append("")
+    return out
 
 
 def write_fleet_summary(loaded, all_findings, fleet_shared, dp_servers, fleet_shared_domains=frozenset(), domain_servers=None):
@@ -1121,6 +1791,8 @@ def write_fleet_summary(loaded, all_findings, fleet_shared, dp_servers, fleet_sh
     lines.append(f"覆盖日期: {', '.join(d for d, _p, _s in loaded)}")
     lines.append("注意：origin 是内网地址，不同节点的相同 IP 不代表同一设备，统计以「节点-IP」为单位。")
     lines.append("")
+
+    lines.extend(merged_overview(all_findings))
 
     flagged = defaultdict(list)  # sev -> [line]
     torrent = []

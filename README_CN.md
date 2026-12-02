@@ -25,7 +25,7 @@ Kuroko 消费 Misaka 产出的连接日志，但不依赖 Misaka 的代码：它
 因本次拆分，此前的统一版本号不再适用。**Misaka 与 Kuroko 此后各自维护独立的版本历史，
 均从 `v1.0.0` 重新开始。** 两者版本号互相独立，**不会**保持同步 —— 各自遵循各自的开发与发布周期。
 
-**本仓库当前版本：Kuroko v1.2.0**（变更记录见 §12）。
+**本仓库当前版本：Kuroko v1.3.0**（变更记录见 §12）。
 
 ## 1. 它解决什么问题
 
@@ -160,7 +160,7 @@ CLEAN  <  INFO  <  WATCH  <  SUSPICIOUS  <  MALICIOUS
    > 数据里这个比值大量精确等于 7.00（21/3、28/4、35/5、399/57…），正是浏览器每主机 6+1 条
    > 并发连接池的固定倍数——这是网络栈属性，不是行为属性。它对时间跨度完全不敏感：
    > `browser.events.data.microsoft.com` 316 次跨 **22 小时**（平均间隔 4.3 分钟、IPv4/IPv6
-   > 双栈各一条 → 比值 2.14）和 `app.wilsonmk.xyz` 399 次挤在 **61 秒**内（0.15 秒一次）
+   > 双栈各一条 → 比值 2.14）和某个人站点的一个子域名 399 次挤在 **61 秒**内（0.15 秒一次）
    > 被一视同仁。改用速率后二者相差三个数量级（0.004 vs 6.5 次/秒），干净分开。
 
    - **明确不做的事**：没有做「多域名扫描/枚举」（同一 origin 短时间内命中大量不同域名）——实测
@@ -218,6 +218,71 @@ CLEAN  <  INFO  <  WATCH  <  SUSPICIOUS  <  MALICIOUS
    > 这个分级是实测逼出来的：本轴初版对任何命中都判 SUSPICIOUS 且不设次数门槛，结果 23 条命中
    > **全部**是 443 端口、1-8 次的 www.f2pool.com / static.f2pool.com 等**官网**（某 origin 几乎
    > 每天看一次，像在看自己的矿池面板）。真正挖矿是 stratum 端口上的持久连接、命中数成千上万。
+
+10. **v1.3.0 新增的四条扫描轴**（`analyze_scan_shapes()`，两个引擎共用同一份逻辑；只看公网 IPv4）。
+    此前横向轴只看高危端口、纵向轴只看 ≤1024、多端口轴又剔除常见服务端口，三者叠加后
+    **80/443/993 等常见端口上的扫描、以及只打高位端口的顺序扫描完全不可见**。四条轴都用结构特征
+    （/16、/24、连号）判定，而不是「IP 数多」——在本机队里 info 侧 443 端口单日扇出 p90=149、
+    p99=946，拿 IP 数当信号必然误杀。
+
+    | 轴 | 判据 | 级别 | 31 天命中 |
+    |---|---|---|---|
+    | `mail_spray` 邮件端口撒网 | 25/110/143/465/587/993/995 上的目标**按 /16 去重**，≥`MAIL_SPRAY_SUSPICIOUS`(40) / ≥`MAIL_SPRAY_MALICIOUS`(150) | SUSPICIOUS / MALICIOUS | info 22 个 origin-day（6 个 origin） |
+    | `cdn_probe` / `netsample` 网段抽样扫描 | 单端口 ≥`NETSAMPLE_MIN_IPS`(150) 个 IP，/24 数÷IP 数 ≥0.9（每 /24 约一个），IP 数÷/16 数 ≥8，≥90% 只命中 1-3 次 | Cloudflare 段占比 ≥80% → `cdn_probe` **INFO**；否则 `netsample` SUSPICIOUS | 10 个，全部是 `cdn_probe` |
+    | `subnet_sweep` /24 整段横扫 | 同端口同 /24 内 ≥`SWEEP_MIN_HOSTS`(150) 台，≥90% 低命中；排除非公网段与局域网发现端口 | SUSPICIOUS | 1 个 |
+    | `portseq` 单目标顺序端口扫描 | 同一 IP 上最长**连号**端口 ≥`PORTSEQ_MIN_RUN`(200) / ≥`PORTSEQ_MALICIOUS_RUN`(1000)，≥80% 只命中 1-2 次；不限 1024 以内 | SUSPICIOUS / MALICIOUS | warning 4、info 3 |
+
+    几条校准时踩到的坑（都实测过）：
+    - **邮件轴按 /16 而不是按 IP 计数**：多账号邮件客户端连 Gmail/Outlook 的 IP 池能到 80 多个 IP，
+      但 /16 不超过 16 个；撞库工具是上千个 /16。20~39 是灰区，不报。
+    - **/24 横扫门槛不能低于约 120**：Apple 的 17.248.x 单个 /24 正常访问就有 117 台，Akamai 有 110 台。
+    - **`portseq` 用「连号」而不是「端口总数」**：单 IP 上几千个高位端口在本机队多为良性——轮换代理网关
+      （2356 个端口、连续 5 天）、端口跳跃/P2P（固定 10 台各 4000 个端口、连续 3 天、最长连号仅 1）。
+    - **非公网段必须排除**：NetBIOS(137)、LocalSend(53317) 的局域网发现流量漏进代理后，会把
+      198.18.0.0/24、26.x 整段 254 台扫一遍，形状与横扫完全相同。
+    - **时间间隔只进 reason 文案、不做门槛**：网段抽样扫描 90% 的目标落在十几秒内，是很强的佐证；
+      但上游只给命中 ≥2 次的行打时间戳，而扫描大多是单次命中（实测一次 1622 个目标里 1611 个无时间）。
+      另外应用启动、代理节点测速也会产生秒级突发，单独用时间会误报。
+    - **`cdn_probe` 只能确认「对 Cloudflare 网段做了每 /24 抽样的批量探测」**，「优选 IP」是推断
+      （10 例里只有 1 例同时看到 `cf.xiu2.xyz` 这个测速工具域名）。Cloudflare 网段表里的
+      104.28~104.31 未经归属核实。
+
+    **同一函数里另有两条非扫描轴，以及一个跨节点关联步骤：**
+
+    - **`proxyware` 带宽变现 / 代理出口软件**。服务条款禁止，**客户端在跑就直接判 MALICIOUS**。
+      判定依据是**客户端端点**而不是品牌名：同一品牌下，官网首页和客户端程序才会连的端点是不同的
+      主机名（如 `c1.traffmonetizer.to`、`api.packetstream.io`、`socket-prod.earn.fm:8443`、
+      `quality.mysterium.network`，完整清单见 `PROXYWARE_CLIENT_ENDPOINTS`）。
+      客户端端点**命中即判 MALICIOUS**，不设次数门槛、不需人工复核（运营方要求）；
+      只碰过品牌官网、没碰任何客户端端点 → `proxyware_site` INFO。不设门槛的原因：traffmonetizer 的心跳
+      很低，实测有 origin 连续 11 天、每天最多 6 次。
+      **这是本版最重要的一条发现**：`mail_spray` 抓到的邮箱撞库与卖带宽软件逐日对齐——某 origin 前 14 天
+      完全正常，开始连 traffmonetizer 的**当天**邮件目标就到了 1100 个 /16，9 天后两者同时消失；另一台
+      不同账号的 origin 同一天开始、同一天出现撒网。即撞库流量大概率是该软件的**买家**借出口发的。
+      因此同日的扫描类 finding 会被 `annotate_proxyware()` 加注「可能是借道流量」。
+      清单只收**卖方**客户端：iproyal / webshare 以及 dataimpulse 的官网和控制台是代理的买方服务，不在此列
+      （dataimpulse 只收它的卖方客户端端点 `c1.dataimpulse.net`）；`l-cdn`、`theta`、`streamr`、`salad`、`meson`
+      试过，会撞上大量无关域名。
+      **Grass 与 Gradient 已从清单移除**（运营方判定误杀太大：浏览器插件形态，多用户代理和共享网关上零星出现）。
+      未核实项：honeygain / pawns / repocket 的端点在数据里没出现过，是按公开资料写的。
+    - **`p2p_shape` 按形状判定的 P2P**（`kind=torrent`，ToS 标记而非威胁）。原 P2P 轴只认 6881-6889 等
+      固定端口；按「单日 ≥300 个只连 1-2 次的高位端口目标」统计共 162 个 origin-day，固定端口法只标出
+      49%。判据：端口 ≥`P2P_SHAPE_MIN_PORT`(10000) 且只命中 1-2 次的目标 ≥`P2P_SHAPE_MIN_PEERS`(300)，
+      且**不同端口数** ≥`P2P_SHAPE_MIN_PORTS`(100)。端口分散这一条用来排除「同一应用端口连很多 IP」的
+      App 流量（实测某服务端口上 600 多个 IP 但只有 6 个不同端口）。
+    - **`apply_cross_node()` 跨节点同目标关联**（在 `apply_cross_day` 之后）。同一个公网 IP 被 ≥2 个
+      不同节点上的 origin 做端口扫描（`vert` / `portseq`）→ 加注，并把仍是 SUSPICIOUS 的升为 MALICIOUS。
+      实测三次这种情况事后核对都是同一个账号在多台机器上协同。目前只在同一份日志（warning 或 info）
+      内关联，不跨两份日志。
+
+    **校准时确认「不是问题」的流量（别为它们加规则）**：5222 是 Telegram + WhatsApp 的裸 IP、
+    5223 是 Apple 推送 + KakaoTalk、5228 是 Google 推送、3478 是 STUN、9339 是手游、7680 是 Windows
+    更新 P2P、22067 是 Syncthing、7844 是 cloudflared——共同点是每种都在十几到几十个节点上同时出现。
+    「同时探同一 IP 的 80 和 443」全机队只有 6 个 origin，属于同一个账号的抢票工具在测 CDN 边缘节点。
+    长期连不上的域名几乎全是坏掉的监控探针在重试（komari / status / pulse 面板），速率不到 1 次/秒，
+    没有 C2 信标形状。31 天里没有到内网段的流量，也没有 ≥2 次/秒的单 IP 洪泛。
+
+    四条轴都不参与跨天 novelty/streak。
 
 ## 6. 跨天关联（核心，`apply_cross_day`）
 
@@ -298,6 +363,15 @@ CLEAN  <  INFO  <  WATCH  <  SUSPICIOUS  <  MALICIOUS
 | `MULTIPORT_MAX_HITS` / `_MAX_RUN` / `_MIN_HIGHRISK` | 多端口轴的三条降噪：持续关系上限 / 连号端口块上限 / 语义锚点最少高危端口数 |
 | `MINING_DOMAIN_HINTS` | 挖矿池域名特征串清单（子串匹配） |
 | `MINING_STRATUM_PORTS` / `MINING_SESSION_MIN_HITS` | 区分「真在挖矿」与「只看了矿池网页」的 stratum 端口集 / 持续会话次数门槛 |
+| `MAIL_PORTS` / `MAIL_SPRAY_SUSPICIOUS` / `_MALICIOUS` | 邮件端口撒网：端口集 / 可疑与恶意的 /16 数门槛（40 / 150） |
+| `NETSAMPLE_*` / `SWEEP_MIN_HOSTS` / `LAN_DISCOVERY_PORTS` / `SCAN_LOWHIT_*` | 网段抽样扫描、/24 横扫及其共用的低命中判定 |
+| `PORTSEQ_MIN_RUN` / `_MALICIOUS_RUN` / `_LOWHIT_SHARE` | 单目标顺序端口扫描：连号端口数门槛（200 / 1000）与低命中占比 |
+| `PROXYWARE_CLIENT_ENDPOINTS` / `PROXYWARE_BRAND_HINTS` | 卖带宽客户端端点（命中即恶意）/ 品牌官网（INFO） |
+| `SENTINEL_RPC_DOMAINS` / `SENTINEL_RPC_IP_ENDPOINTS` / `SENTINEL_RELATED_SUFFIXES` | Sentinel dVPN 节点的 RPC 与相关域名 |
+| `P2P_SHAPE_MIN_PORT` / `_MIN_PEERS` / `_MIN_PORTS` | 按形状判定的 P2P |
+| `FLOOD_*` / `ATTACK_METER_MIN_HITS` | CC 洪泛升级条件 / 流量计数站 |
+| `HORIZ_HEAVY_TARGET_PORTS` | 横向轴剔除「当天被连了海量端口」的目标 |
+| `OPENAI_CROSSDAY_WINDOW_DAYS` / `OPENAI_SENTINEL_DOMAINS` | 注册机跨天核实的窗口天数 / 计入鉴权侧的人机验证接口 |
 
 ## 10. 运行
 
@@ -330,6 +404,76 @@ python classify_info_logs.py
 - 尚未逐条人工核验的输出：两个引擎的 SUSPICIOUS 清单、`domain_scatter` 与 `torrent` 的条目。
 
 ## 12. 变更记录
+
+### v1.3.0
+
+基于 2026-11-01~12-01 共 31 天归档（warning 21,236 / info 37,427 个 origin-day）的人工判读，
+并与部分机器的磁盘取证结果逐条对照。各轴的判据与校准细节见 §5.10，这里只列变化。
+
+**新增检测**
+
+- `mail_spray` 邮件端口撒网：邮箱撞库此前完全不可见（实测一例单日 993 端口连 4577 台、分布在 2778 个
+  /16、连续 9 天，旧引擎只给了「域名过散」INFO）。
+- `netsample` / `cdn_probe` 网段抽样扫描（每 /24 抽一个 IP），落在 Cloudflare 段的归为 INFO。
+- `subnet_sweep` 常见端口上的 /24 整段横扫。
+- `portseq` 不限 1024 以内的单目标顺序端口扫描（高位端口段的顺序扫描此前四条全判干净）。
+- `proxyware` 带宽变现 / 代理出口软件：按**客户端端点**而不是品牌名判定，命中即 MALICIOUS（运营方规则）。
+  清单含 traffmonetizer、packetstream、earn.fm、Mysterium、EarnApp（含安装包 CDN）、Bright Data SDK、
+  DataImpulse 卖方客户端、Wipter、9Hits，以及 **Sentinel dVPN 节点**（节点配置里的 RPC 地址与相关域名）。
+  同日的扫描类告警会被加注「可能是借道流量」。
+- `p2p_shape` 按形状判定的 P2P（随机高位端口的大量一次性对端），补上固定端口法漏掉的约一半。
+- `attack_meter` 流量计数站（dstat 类），以及 `domain_storm` 的 CC 洪泛升级条件（风暴窗口内同时直连多个
+  Web 端口裸 IP，仅 info 引擎；或当日访问过计数站）。
+- `apply_cross_node()`：同一公网 IP 被 ≥2 个节点上的 origin 做端口扫描时加注，并把可疑升为恶意。
+
+**修正**
+
+- `domain_storm` 重新校准（速率 2.0 → 0.9、次数 150 → 1000）：上游对同一 origin、同一目的地 1 秒内的
+  重复命中做了去重，次数约封顶在 1 次/秒，原门槛等于把本轴关掉了。**并发因此在日志里不可见**，
+  任何依赖「并发度」的推理都不成立。
+- 横向高危端口轴新增两条目标过滤：剔除大厂**服务**网段（不含任何云主机网段）、剔除当天被连了
+  ≥100 个端口的目标。修掉 445 连到 Google/Cloudflare、git 走 SSH 被当成「SSH 扇出」、端口跳跃
+  对端碰巧落在 37215 等误报。
+- 端口 22 允许被跨天稳定性从 MALICIOUS 降到 WATCH（仅 info 引擎）。这是对 §6「跨天关联不改单日
+  MALICIOUS」的唯一例外：一支固定 SSH 机器清单缓慢增长时会越过恶意线，而目标几乎全是老面孔。
+- `openai_auth`：跨天真实使用核实只看前后 `OPENAI_CROSSDAY_WINDOW_DAYS`(3) 天，不再看「当月任意一天」
+  （月初有过使用，就把之后连续多天的纯注册机流量整段降级了）；OpenAI 人机验证接口
+  `sentinel.openai.com` 计入鉴权侧（正常重度用户几乎不碰它）。
+- `proxyware` 判定理由不再断言「本机装了软件」：对本身在给别人当代理的机器（机场后端、开着的
+  SOCKS/HTTP 代理，包括弱口令被人扫到借用的），下游用户跑客户端在日志里与本机自装完全一样。两种情况
+  出口都是本机队的 IP，处置相同，引擎一律判恶意。
+- 曾经纳入、实测误杀太大而移除的：Grass / Gradient（浏览器插件形态）、Keplr 钱包的 Sentinel 接口
+  （装了钱包就会自动轮询）。代码里留有注释，不要加回来。
+
+**报告**
+
+- 跨天总览 `FLEET_SUMMARY_*.txt` 顶部新增「按机器合并」：同一台机器多天只占一行（级别、天数、首末日期、
+  触发原因），逐日清单仍保留在下方。整月命中的机器不再淹没其余告警。
+
+**效果**（同一份 31 天数据，旧 → 新）：warning 恶意 10→79、可疑 2→3、关注 2→2、信息 53→57、P2P 83→98；
+info 恶意 17→462、可疑 25→30、关注 62→61、信息 370→337、P2P 383→513（单位是「机器·天」）。
+按机器合并后，info 侧恶意为 47 台。恶意数的增长绝大部分来自 `proxyware`：一批 Sentinel dVPN 节点与
+EarnApp 出口几乎整月每天命中，共享网关因 Bright Data SDK 整月命中；其余主要来自 `mail_spray` 与新的扫描轴。
+既有判定被下调的只有横向轴目标过滤去掉的误报和 22 端口的跨天降级；`openai_auth` 的窗口化让一段
+连续 4 天的注册机流量由 WATCH 回到 SUSPICIOUS。
+
+**已知限制**
+
+- **采集盲区**：连接日志只覆盖经 mihomo 出网、且由 incus agent 上报的节点。PVE、KVM 节点和出口单元不叫
+  `mihomo-*` 的 incus 节点都没有日志；实测运行时间最长的几台卖带宽机器恰好全在盲区内。
+  「日志里没有」不等于「没有行为」。节点名取自宿主机上的服务名，可能与实例表不一致。
+- **上游丢掉的字段**：报告行没有协议（TCP/UDP 混在一起，判不了 SIP 扫描、反射放大），单次命中没有时间戳，
+  没有字节数和连接时长（长连接的挖矿、被控端回连、慢速爆破都看不出来）。这些数据在上游是有的。
+- **归属**：日志只有「节点-内网 IP」，实例删除后内网 IP 会分给新租户，按现有实例表对账号时必须核对开通时间。
+- **看到但没做规则**：8080 等端口上验证公开代理列表的撒网（二义性大）；单目标匀速重连（与延迟监控分不开）；
+  「代理出口」形状（整段开关、每天数千个冷门目的地，与多用户代理池难区分，正样本太少）。
+- **样本很少的规则**：`attack_meter`、CC 洪泛升级、`apply_cross_node()` 各只有 1~3 个实测样本，门槛无法
+  进一步校准。
+
+**新增可调参数**：`MAIL_PORTS`、`MAIL_SPRAY_*`、`NETSAMPLE_*`、`SCAN_LOWHIT_*`、`SWEEP_MIN_HOSTS`、
+`LAN_DISCOVERY_PORTS`、`PORTSEQ_*`、`PROXYWARE_CLIENT_ENDPOINTS`、`PROXYWARE_BRAND_HINTS`、`SENTINEL_RPC_*`、
+`SENTINEL_RELATED_SUFFIXES`、`SENTINEL_NODE_MIN_HITS`、`P2P_SHAPE_*`、`FLOOD_*`、`ATTACK_METER_MIN_HITS`、
+`HORIZ_HEAVY_TARGET_PORTS`、`OPENAI_CROSSDAY_WINDOW_DAYS`、`OPENAI_SENTINEL_DOMAINS`。
 
 ### v1.2.0
 
